@@ -3,13 +3,13 @@
 > Material pra equipe de TI hospedar o FEFO num subdomínio da empresa. Os nomes técnicos (pasta do projeto, repositório, serviço systemd, etc.) continuam usando "raviera"/"dashboard-raviera" internamente (nome do projeto quando começou) — só o nome exibido pro usuário é "FEFO".
 > Dúvidas técnicas sobre este guia: fale com Felipe (responsável pelo projeto).
 >
-> **Versão deste guia: 0.47** (o número da versão instalada aparece no rodapé do próprio sistema, e o histórico de mudanças de cada versão fica em `CHANGELOG.md` na raiz do repositório).
+> **Versão deste guia: 0.59** (o número da versão instalada aparece no rodapé do próprio sistema, e o histórico de mudanças de cada versão fica em `CHANGELOG.md` na raiz do repositório).
 
 ---
 
 ## 0. Antes de começar: conhecido/pendente nesta versão
 
-- **Google Ads não está sincronizando** — o token de autorização expirou e precisa ser gerado de novo (não é um problema da instalação; já estava assim antes de subir pro servidor). O dashboard de Google Ads carrega normalmente, só não traz dado novo até isso ser resolvido.
+- **Google Ads** agora sincroniza com dados reais, inclusive o saldo de cada conta. Pra isso o `.env` precisa trazer as 5 variáveis `GOOGLE_ADS_*` (o Felipe já envia preenchidas). Se um dia o Google recusar o token (erro `invalid_grant`, que aparece como alerta no sino do painel), o token novo é gerado **no computador do Felipe** (`backend/gerar_token_google.py`, que abre o navegador) e só o valor de `GOOGLE_ADS_REFRESH_TOKEN` é trocado no `.env` do servidor — não é preciso gerar nada no servidor.
 - **SAC (Instagram/Facebook)** ainda em modo demonstração — depende de uma permissão extra do Meta que ainda não foi liberada.
 - Isso não impede a instalação nem afeta Meta Ads, Instagram orgânico, Funil/Informações Gerais ou Notícias do Setor, que já funcionam com dados reais.
 
@@ -21,7 +21,7 @@
 - **Frontend**: um único arquivo HTML (`frontend/index.html`) com React carregado via CDN — não tem build (webpack/vite/npm), o próprio backend serve esse arquivo direto.
 - **Porta interna**: a aplicação roda na porta `8000` (via Uvicorn). Em produção, essa porta **não deve ficar exposta direto pra internet** — um proxy reverso (Nginx) na frente cuida do HTTPS e repassa pra ela.
 - **Importante — rodar com um único processo**: a aplicação tem um agendador interno (sincroniza sozinha às 06h todo dia). Se o Uvicorn for configurado com `--workers 2` (ou mais) achando que isso melhora performance, o agendador roda em dobro/triplo e sincroniza a mesma coisa várias vezes ao mesmo tempo. Os arquivos prontos deste guia (`deploy/dashboard-raviera.service`, `deploy/Dockerfile`) já rodam com um processo só — não adicione `--workers` a eles.
-- Já existe um repositório Git com todo o código: `https://github.com/drackaru-glitch/dashboard-mkt-raviera` (pode cloná-lo direto no servidor).
+- O código também está num repositório Git **privado**: `https://github.com/drackaru-glitch/dashboard-mkt-raviera`. Por ser privado, o servidor só consegue clonar com uma credencial (deploy key somente leitura). Se isso não for conveniente, use o **pacote offline (pen drive)** descrito na seção 3-B — ele traz tudo e não depende do GitHub.
 
 ---
 
@@ -41,13 +41,13 @@
 
 ## 3. Quais arquivos sobem, e como
 
-### Opção recomendada: `git clone` direto no servidor
+### Opção A: `git clone` direto no servidor (exige acesso ao repositório privado)
 
-Como o código já está no GitHub, o jeito mais simples é o próprio servidor puxar o repositório:
+O repositório é privado, então o servidor precisa de uma credencial de **somente leitura**. O jeito mais seguro é uma *deploy key*: gerar uma chave SSH no servidor (`ssh-keygen -t ed25519`), e o Felipe cadastrá-la em GitHub → repositório → Settings → Deploy keys (sem marcar "Allow write access"). Depois:
 
 ```bash
 cd /opt
-git clone https://github.com/drackaru-glitch/dashboard-mkt-raviera.git
+git clone git@github.com:drackaru-glitch/dashboard-mkt-raviera.git
 ```
 
 Isso já traz a estrutura certa. **Só que dois arquivos importantes não vêm pelo Git (de propósito, por segurança)** e precisam ser transferidos separadamente, por um canal seguro (não por e-mail/chat aberto):
@@ -58,6 +58,19 @@ Isso já traz a estrutura certa. **Só que dois arquivos importantes não vêm p
 | `backend/raviera.db` | Banco de dados com as marcas, contas, usuários e histórico já cadastrados | Peça pro Felipe te enviar esse arquivo também — **evita ter que recadastrar as 24 marcas do zero** |
 
 Se preferir começar do zero (banco vazio, sem as marcas já cadastradas), pule o `raviera.db` — a aplicação cria um banco novo sozinha na primeira vez que rodar, e um usuário admin inicial é criado pelo script `seed.py` (passo 4.4).
+
+### Opção B: pacote offline (pen drive), sem GitHub
+
+O Felipe entrega uma pasta `FEFO-para-o-TI` com: `fefo-codigo-v0.59.bundle` (o código com o histórico de versões), `fefo-codigo-v0.59.zip` (o mesmo código, sem histórico), este guia e o arquivo `LEIA-ME`. O `.env` e o `raviera.db` vão separados, por outro canal seguro.
+
+```bash
+cd /opt
+git clone /caminho/do/pendrive/fefo-codigo-v0.59.bundle dashboard-mkt-raviera
+cd dashboard-mkt-raviera
+git branch --show-current   # deve mostrar "main"
+```
+
+Se preferir sem Git, descompacte o `.zip` em `/opt/dashboard-mkt-raviera`. Daí em diante o servidor segue igual (passos 4.3 em diante). Sem GitHub, **a atualização automática (`auto-update.sh`) não funciona** — as versões novas chegam por um novo `.bundle` (seção 7, "Atualizar sem GitHub").
 
 ### Se não for usar Git (upload manual via SFTP/zip)
 
@@ -90,10 +103,10 @@ sudo apt install -y python3.12 python3.12-venv python3-pip nginx certbot python3
 
 ### 4.2 Obter o código
 
+Use a Opção A ou a Opção B da seção 3 e entre na pasta do projeto:
+
 ```bash
-cd /opt
-sudo git clone https://github.com/drackaru-glitch/dashboard-mkt-raviera.git
-cd dashboard-mkt-raviera
+cd /opt/dashboard-mkt-raviera
 ```
 
 ### 4.3 Criar ambiente virtual e instalar dependências Python
@@ -247,7 +260,19 @@ Duas coisas pra ficar de olho antes de rodar isso:
 - **Confira o `CHANGELOG.md`** da nova versão — raramente, uma mudança de banco de dados exige um comando extra (o próprio changelog avisa quando isso acontece; se não avisar, é só `git pull` + reiniciar mesmo).
 - O `backend/.env` e `backend/raviera.db` **não fazem parte do `git pull`** (ficam de fora do repositório de propósito) — uma atualização normal nunca mexe neles.
 
-### Atualização automática (recomendado)
+### Atualizar sem GitHub (pacote offline)
+
+Quando o Felipe avisar que há versão nova, ele entrega um arquivo `fefo-codigo-vX.YY.bundle` (e o `CHANGELOG.md` atualizado). No servidor:
+
+```bash
+cd /opt/dashboard-mkt-raviera
+sudo git pull /caminho/do/pendrive/fefo-codigo-vX.YY.bundle main
+sudo systemctl restart dashboard-raviera
+```
+
+O `.env` e o `raviera.db` continuam intocados, como na atualização normal.
+
+### Atualização automática (recomendado, só com acesso ao GitHub)
 
 Como quem mantém o projeto (Felipe, junto com a Claude) não tem acesso ao servidor de produção, o ideal é o **servidor mesmo verificar sozinho** se tem versão nova, em vez de alguém do TI precisar rodar o `git pull` manualmente toda vez. Tem um script pronto em `deploy/auto-update.sh` que faz isso.
 
@@ -278,7 +303,9 @@ Se a equipe de TI preferir manter controle manual sobre quando cada atualizaçã
 - [ ] Servidor Linux provisionado (SSH liberado, porta 443 aberta)
 - [ ] Subdomínio criado e DNS apontando pro servidor
 - [ ] Python 3.12+, Nginx e Certbot instalados
-- [ ] Código clonado em `/opt/dashboard-mkt-raviera`
+- [ ] Fuso horário do servidor em `America/Campo_Grande` (`sudo timedatectl set-timezone America/Campo_Grande`) — a sincronização automática roda às 06h pelo relógio do servidor
+- [ ] Servidor com saída pra internet liberada (HTTPS 443) para: `graph.facebook.com`, `googleads.googleapis.com`, `oauth2.googleapis.com`, `nominatim.openstreetmap.org` e os sites de notícias (`quatrorodas.abril.com.br`, `motor1.uol.com.br`, `autopapo.com.br`)
+- [ ] Código no servidor em `/opt/dashboard-mkt-raviera` (clone com deploy key, `.bundle` ou `.zip`)
 - [ ] `.env` e `raviera.db` recebidos do Felipe por canal seguro e colocados em `backend/`
 - [ ] Ambiente virtual criado e dependências instaladas
 - [ ] Serviço systemd configurado e rodando (`systemctl status dashboard-raviera`)
