@@ -71,7 +71,10 @@
 
 <script type="text/babel" data-presets="react">
 const { useState, useMemo, useEffect, useRef, useCallback } = React;
-const APP_VERSION = "0.59";
+const APP_VERSION = "0.60";
+// true só na cópia empacotada pra fora da Raviera (ver deploy/build_exe.bat) — esconde o menu
+// de trocar de módulo, deixando só o Meta Ads visível. Aqui na Raviera fica sempre false.
+const SOMENTE_META = false;
 
 /* ================================================================== */
 /* 1) CLIENTE DA API (backend próprio, substitui o Apps Script)         */
@@ -3204,6 +3207,664 @@ function ConcorrenciaDashboard({ token, dark, cardBg, mutedText, pushToast, role
   );
 }
 
+/* ================================================================== */
+/* FUNIL DE LEADS — lead a lead (Followize + Letalk), custo por etapa  */
+/* ================================================================== */
+
+// Safra: conta os leads que ENTRARAM no período e até onde cada um chegou (mesmo que a venda
+// tenha sido depois). O gasto é o do Meta no mesmo período. Ver funil_leads_router.py.
+const FUNIL_LEADS_ETAPAS = [
+  { id: "lead", label: "Lead", cor: "#3b82f6" },
+  { id: "nao_respondeu", label: "Não respondeu", cor: "#94a3b8", semFonte: true },
+  { id: "simulacao", label: "Simulação", cor: "#8b5cf6" },
+  { id: "test_drive", label: "Test drive", cor: "#f59e0b" },
+  { id: "venda", label: "Venda", cor: "#10b981" },
+];
+const FUNIL_LEADS_NIVEIS = [
+  { id: "marca", label: "Marca", campos: ["marca"] },
+  { id: "campanha", label: "Campanha", campos: ["marca", "campanha"] },
+  { id: "conjunto", label: "Conjunto", campos: ["marca", "campanha", "conjunto"] },
+  { id: "anuncio", label: "Anúncio", campos: ["marca", "campanha", "conjunto", "anuncio"] },
+];
+const custoPor = (gasto, n) => (n > 0 && gasto > 0 ? fmtBRL(gasto / n) : "—");
+const pctDe = (n, total) => (total > 0 ? fmtPct1((n / total) * 100) : "—");
+
+function somarLinhasFunil(linhas) {
+  const t = { gasto: 0, valor_vendas: 0 };
+  FUNIL_LEADS_ETAPAS.forEach((e) => { t[e.id] = 0; });
+  linhas.forEach((l) => {
+    t.gasto += l.gasto; t.valor_vendas += l.valor_vendas;
+    FUNIL_LEADS_ETAPAS.forEach((e) => { t[e.id] += l[e.id]; });
+  });
+  return t;
+}
+
+// Janela de detalhe do Funil de Leads: lista quem formou o número clicado e, ao clicar num
+// lead, a ficha dele com a origem e as provas (aviso do Followize, anúncio no Meta, Letalk).
+const PLATAFORMA_COR = {
+  Instagram: "bg-pink-500/15 text-pink-500", Facebook: "bg-blue-500/15 text-blue-500", Google: "bg-amber-500/15 text-amber-600",
+  WhatsApp: "bg-emerald-500/15 text-emerald-600", Site: "bg-cyan-500/15 text-cyan-600", TikTok: "bg-neutral-500/15 text-neutral-500",
+};
+const VINCULO_INFO = {
+  id: { label: "ID no nome", cls: "bg-emerald-500/15 text-emerald-600" },
+  nome: { label: "pelo nome", cls: "bg-sky-500/15 text-sky-600" },
+  ambiguo: { label: "nome repetido", cls: "bg-amber-500/15 text-amber-600" },
+  pendente: { label: "não identificado", cls: "bg-amber-500/15 text-amber-600" },
+  sem_anuncio: { label: "sem anúncio", cls: "bg-neutral-500/15 text-neutral-500" },
+};
+const FONTE_NOME = { followize: "Followize", followize_relatorio: "relatório do Followize", letalk: "Letalk", sistema: "FEFO", meta: "formulário do Meta" };
+const fmtDataHora = (iso) => (iso ? new Date(iso).toLocaleString("pt-BR", { day: "2-digit", month: "2-digit", year: "2-digit", hour: "2-digit", minute: "2-digit" }) : "—");
+const fmtFone = (t) => (t && t.length === 13 ? `(${t.slice(2, 4)}) ${t.slice(4, 9)}-${t.slice(9)}` : t || "—");
+
+function PlataformaBadge({ nome }) {
+  return <span className={"inline-block px-1.5 py-0.5 rounded text-[11px] font-semibold whitespace-nowrap " + (PLATAFORMA_COR[nome] || "bg-neutral-500/15 text-neutral-500")}>{nome}</span>;
+}
+
+// Mês fechado = calendário (01 ao último dia). Mês fiscal = do dia 26 ao dia 26 do mês seguinte,
+// os dois inclusos (definição do Felipe, 30/11/2026): o mês fiscal "de dezembro" vai de 26/11 a
+// 26/12. O dia 26 aparece no fim de um mês e no começo do seguinte. "Atual" vai até hoje.
+const DIA_FISCAL = 26;
+function getFunilRange(tipoMes, periodo, customStart, customEnd) {
+  if (periodo === "custom" || tipoMes !== "fiscal") return getPeriodRange(periodo, customStart, customEnd);
+  const hoje = new Date(); hoje.setHours(0, 0, 0, 0);
+  // Até o dia 26 ainda é o mês fiscal que começou no dia 26 do mês passado.
+  const inicioAtual = hoje.getDate() > DIA_FISCAL
+    ? new Date(hoje.getFullYear(), hoje.getMonth(), DIA_FISCAL)
+    : new Date(hoje.getFullYear(), hoje.getMonth() - 1, DIA_FISCAL);
+  if (periodo === "mesAtual") return { start: inicioAtual, end: hoje };
+  return { start: new Date(inicioAtual.getFullYear(), inicioAtual.getMonth() - 1, DIA_FISCAL), end: inicioAtual };
+}
+
+// Cor fixa por origem (a cor segue a origem, nunca a posição): primeiras 5 cores da paleta
+// categórica validada do guia de gráficos, na mesma ordem; "Outros" em cinza neutro.
+const ORIGENS_PIZZA = [
+  { id: "Facebook", claro: "#2a78d6", escuro: "#3987e5" },
+  { id: "Instagram", claro: "#eb6834", escuro: "#d95926" },
+  { id: "Google", claro: "#1baf7a", escuro: "#199e70" },
+  { id: "WhatsApp", claro: "#eda100", escuro: "#c98500" },
+  { id: "Site", claro: "#e87ba4", escuro: "#d55181" },
+  { id: "Outros", claro: "#a3a3a3", escuro: "#737373" },
+];
+const ETAPAS_PIZZA = [
+  { id: "venda", label: "Vendas" }, { id: "test_drive", label: "Test drives" },
+  { id: "simulacao", label: "Simulações" }, { id: "lead", label: "Leads" },
+];
+
+function OrigemPizza({ origens, marcaFiltro, dark, cardBg, mutedText, onAbrir }) {
+  const [etapa, setEtapa] = useState("venda");
+  const [hover, setHover] = useState(null);
+  const contagem = {};
+  ORIGENS_PIZZA.forEach((o) => { contagem[o.id] = 0; });
+  origens.filter((o) => marcaFiltro === "todas" || o.marca === marcaFiltro).forEach((o) => {
+    const id = ORIGENS_PIZZA.some((x) => x.id === o.plataforma) ? o.plataforma : "Outros";
+    contagem[id] += o[etapa];
+  });
+  const total = Object.values(contagem).reduce((a, b) => a + b, 0);
+  const fatias = ORIGENS_PIZZA.map((o) => ({ ...o, n: contagem[o.id], cor: dark ? o.escuro : o.claro })).filter((f) => f.n > 0);
+  const naoInformado = origens.filter((o) => (marcaFiltro === "todas" || o.marca === marcaFiltro) && o.plataforma === "Não informado")
+    .reduce((a, o) => a + o[etapa], 0);
+
+  // Pizza em SVG: raio 80, fatias separadas por um traço da cor do fundo (2px).
+  const R = 80, C = 90;
+  const superficie = dark ? "#171717" : "#ffffff";
+  let angulo = -Math.PI / 2;
+  const arcos = fatias.map((f) => {
+    const a0 = angulo, a1 = angulo + (f.n / total) * Math.PI * 2;
+    angulo = a1;
+    const p = (a) => [C + R * Math.cos(a), C + R * Math.sin(a)];
+    const [x0, y0] = p(a0), [x1, y1] = p(a1);
+    const d = fatias.length === 1
+      ? `M ${C} ${C - R} A ${R} ${R} 0 1 1 ${C - 0.01} ${C - R} Z`
+      : `M ${C} ${C} L ${x0} ${y0} A ${R} ${R} 0 ${a1 - a0 > Math.PI ? 1 : 0} 1 ${x1} ${y1} Z`;
+    return { ...f, d };
+  });
+  const etapaLabel = ETAPAS_PIZZA.find((e) => e.id === etapa).label;
+  const botao = (ativo) => "px-2.5 py-1 rounded-md text-xs font-semibold " +
+    (ativo ? "bg-blue-600 text-white" : (dark ? "bg-neutral-800 text-neutral-300 hover:bg-neutral-700" : "bg-neutral-100 text-neutral-600 hover:bg-neutral-200"));
+
+  return (
+    <div className={"rounded-xl border p-4 " + cardBg}>
+      <div className="flex flex-wrap items-center gap-2 mb-3">
+        <h3 className="text-sm font-bold mr-auto">Origem — de onde vêm as {etapaLabel.toLowerCase()}</h3>
+        {ETAPAS_PIZZA.map((e) => <button key={e.id} onClick={() => setEtapa(e.id)} className={botao(etapa === e.id)}>{e.label}</button>)}
+      </div>
+      {total === 0 ? <p className={"text-xs " + mutedText}>Nenhum(a) no período.</p> : (
+        <div className="flex flex-wrap items-center gap-6">
+          <div className="relative">
+            <svg width={C * 2} height={C * 2} viewBox={`0 0 ${C * 2} ${C * 2}`} role="img"
+              aria-label={`${etapaLabel} por origem: ` + fatias.map((f) => `${f.id} ${pctDe(f.n, total)}`).join(", ")}>
+              {arcos.map((f) => (
+                <path key={f.id} d={f.d} fill={f.cor} stroke={superficie} strokeWidth="2" className="cursor-pointer"
+                  opacity={hover && hover !== f.id ? 0.45 : 1}
+                  onMouseEnter={() => setHover(f.id)} onMouseLeave={() => setHover(null)}
+                  onClick={() => onAbrir(etapa, f.id)} />
+              ))}
+            </svg>
+            {hover && (() => {
+              const f = fatias.find((x) => x.id === hover);
+              return (
+                <div className={"absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 pointer-events-none rounded-md border px-2 py-1 text-xs shadow " + (dark ? "bg-neutral-900 border-neutral-700" : "bg-white border-neutral-200")}>
+                  <b>{f.id}</b><br />{pctDe(f.n, total)} · {fmtNum(f.n)}
+                </div>
+              );
+            })()}
+          </div>
+          <ul className="flex-1 min-w-[220px] space-y-1.5 text-xs">
+            {fatias.map((f) => (
+              <li key={f.id}>
+                <button onClick={() => onAbrir(etapa, f.id)} onMouseEnter={() => setHover(f.id)} onMouseLeave={() => setHover(null)}
+                  className={"w-full grid grid-cols-[14px_1fr_auto_auto] items-center gap-2 rounded px-1 py-0.5 text-left " + (dark ? "hover:bg-neutral-800" : "hover:bg-neutral-100")}>
+                  <span className="h-3 w-3 rounded-sm" style={{ background: f.cor }} />
+                  <span className="font-semibold">{f.id}</span>
+                  <span className="font-bold tabular-nums">{pctDe(f.n, total)}</span>
+                  <span className={"tabular-nums w-14 text-right " + mutedText}>{fmtNum(f.n)}</span>
+                </button>
+              </li>
+            ))}
+            <li className={"pt-1 border-t flex justify-between " + mutedText + (dark ? " border-neutral-800" : " border-neutral-200")}>
+              <span>Total</span><span className="tabular-nums">{fmtNum(total)}</span>
+            </li>
+            {naoInformado > 0 && <li className={"text-[11px] " + mutedText}>{fmtNum(naoInformado)} sem origem informada no Followize (em "Outros").</li>}
+          </ul>
+        </div>
+      )}
+      <p className={"mt-3 text-[11px] " + mutedText}>Origem que o Followize informou em cada lead. Clique numa fatia para ver os clientes.</p>
+    </div>
+  );
+}
+
+function FunilLeadsModal({ drill, inicio, fim, token, dark, onClose }) {
+  const [lista, setLista] = useState(null);
+  const [erro, setErro] = useState(null);
+  const [busca, setBusca] = useState("");
+  const [leadAberto, setLeadAberto] = useState(null);
+
+  useEffect(() => {
+    if (!drill) return;
+    setLista(null); setErro(null); setBusca(""); setLeadAberto(drill.leadId || null);
+    if (drill.leadId) return;
+    authJson("/api/funil-leads/leads", token, {
+      method: "POST",
+      body: JSON.stringify({ inicio, fim, etapa: drill.etapa, chaves: drill.chaves, marca: drill.marca, plataforma: drill.plataforma || null }),
+    }).then(setLista).catch((e) => setErro(e.message));
+  }, [drill]);
+
+  useEffect(() => {
+    const esc = (e) => { if (e.key === "Escape") onClose(); };
+    window.addEventListener("keydown", esc);
+    return () => window.removeEventListener("keydown", esc);
+  }, []);
+
+  if (!drill) return null;
+  const muted = dark ? "text-neutral-400" : "text-neutral-500";
+  const etapaNome = (FUNIL_LEADS_ETAPAS.find((e) => e.id === drill.etapa) || {}).label;
+  const alvo = busca.trim().toLowerCase();
+  const filtrados = lista ? lista.leads.filter((l) => !alvo || [l.nome, l.telefone, l.anuncio, l.campanha, l.plataforma, l.marca]
+    .some((x) => (x || "").toLowerCase().includes(alvo))) : [];
+
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 px-4" onClick={onClose}>
+      <div onClick={(e) => e.stopPropagation()}
+        className={"w-full max-w-5xl max-h-[88vh] overflow-y-auto rounded-xl border p-5 flex flex-col gap-4 shadow-xl " + (dark ? "bg-neutral-900 border-neutral-800" : "bg-white border-neutral-200")}>
+        {leadAberto ? (
+          <FichaLead leadId={leadAberto} token={token} dark={dark} muted={muted}
+            onVoltar={drill.leadId ? null : () => setLeadAberto(null)} onClose={onClose} />
+        ) : (
+          <>
+            <div className="flex items-start justify-between gap-3">
+              <div className="min-w-0">
+                <p className={"text-[11px] font-semibold uppercase tracking-wide " + muted}>{drill.titulo}</p>
+                <p className="text-sm font-bold">{etapaNome}{drill.plataforma ? " · origem " + drill.plataforma : ""} — {lista ? fmtNum(lista.total) : "…"} lead(s)</p>
+              </div>
+              <button onClick={onClose} className={"h-8 w-8 flex items-center justify-center rounded-lg " + (dark ? "hover:bg-neutral-800" : "hover:bg-neutral-100")} aria-label="Fechar"><IconX className="h-4 w-4" /></button>
+            </div>
+            {erro && <p className="text-xs text-red-500">{erro}</p>}
+            {!lista && !erro && <p className={"text-xs " + muted}>Carregando…</p>}
+            {lista && (
+              <>
+                <input value={busca} onChange={(e) => setBusca(e.target.value)} placeholder="Buscar por nome, telefone, anúncio, origem…"
+                  className={"w-full px-3 py-2 rounded-lg border text-xs " + (dark ? "bg-neutral-950 border-neutral-800" : "bg-white border-neutral-300")} />
+                {lista.cortado && <p className={"text-[11px] " + muted}>Mostrando os 500 mais recentes. Use a busca ou filtre por anúncio na tabela.</p>}
+                <div className="overflow-x-auto">
+                  <table className="w-full text-xs">
+                    <thead className={"text-left " + muted}>
+                      <tr>
+                        <th className="pb-2 pr-3 font-semibold">Cliente</th>
+                        <th className="pb-2 pr-3 font-semibold">Origem</th>
+                        <th className="pb-2 pr-3 font-semibold">Anúncio</th>
+                        <th className="pb-2 pr-3 font-semibold whitespace-nowrap">Entrou</th>
+                        {drill.etapa !== "lead" && <th className="pb-2 pr-3 font-semibold whitespace-nowrap">{etapaNome}</th>}
+                        <th className="pb-2 font-semibold">Ligação</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {filtrados.map((l) => {
+                        const vi = VINCULO_INFO[l.vinculo] || VINCULO_INFO.pendente;
+                        return (
+                          <tr key={l.id} onClick={() => setLeadAberto(l.id)}
+                            className={"border-t align-top cursor-pointer " + (dark ? "border-neutral-800 hover:bg-neutral-800/60" : "border-neutral-100 hover:bg-neutral-50")}>
+                            <td className="py-2 pr-3">
+                              <div className="font-semibold">{l.nome || "Sem nome"}</div>
+                              <div className={"text-[11px] " + muted}>{fmtFone(l.telefone)} · {l.marca}</div>
+                            </td>
+                            <td className="py-2 pr-3"><PlataformaBadge nome={l.plataforma} /></td>
+                            <td className="py-2 pr-3 max-w-[320px]">
+                              <div className="font-medium break-words">{l.anuncio}</div>
+                              <div className={"text-[11px] break-words " + muted}>{[l.campanha, l.conjunto].filter((x) => x && x !== "—").join(" › ")}</div>
+                            </td>
+                            <td className="py-2 pr-3 whitespace-nowrap">{fmtDataHora(l.entrouEm)}</td>
+                            {drill.etapa !== "lead" && (
+                              <td className="py-2 pr-3 whitespace-nowrap">
+                                {fmtDataHora(l.etapaEm)}
+                                {drill.etapa === "venda" && l.valorVenda ? <div className={"text-[11px] " + muted}>{fmtBRL(l.valorVenda)}</div> : null}
+                              </td>
+                            )}
+                            <td className="py-2"><span className={"inline-block px-1.5 py-0.5 rounded text-[11px] font-semibold whitespace-nowrap " + vi.cls}>{vi.label}</span></td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                  {!filtrados.length && <p className={"text-xs py-3 " + muted}>Nenhum lead.</p>}
+                </div>
+              </>
+            )}
+          </>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function FichaLead({ leadId, token, dark, muted, onVoltar, onClose }) {
+  const [f, setF] = useState(null);
+  const [erro, setErro] = useState(null);
+  const [verBruto, setVerBruto] = useState({});
+  useEffect(() => {
+    setF(null); setErro(null);
+    authJson(`/api/funil-leads/lead/${leadId}`, token).then(setF).catch((e) => setErro(e.message));
+  }, [leadId]);
+
+  const caixa = "rounded-lg border p-3 " + (dark ? "border-neutral-800 bg-neutral-950/40" : "border-neutral-200 bg-neutral-50");
+  const linkBtn = "inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md text-xs font-semibold bg-blue-600 text-white hover:bg-blue-700";
+  const cab = (
+    <div className="flex items-start justify-between gap-3">
+      <div className="flex items-center gap-2 min-w-0">
+        {onVoltar && <button onClick={onVoltar} className={"px-2 py-1 rounded-md text-xs font-semibold " + (dark ? "bg-neutral-800 hover:bg-neutral-700" : "bg-neutral-100 hover:bg-neutral-200")}>← Voltar</button>}
+        <div className="min-w-0">
+          <p className={"text-[11px] font-semibold uppercase tracking-wide " + muted}>{f ? f.marca : "Lead"}</p>
+          <p className="text-sm font-bold truncate">{f ? (f.nome || "Sem nome") : "Carregando…"}</p>
+        </div>
+      </div>
+      <button onClick={onClose} className={"h-8 w-8 flex items-center justify-center rounded-lg " + (dark ? "hover:bg-neutral-800" : "hover:bg-neutral-100")} aria-label="Fechar"><IconX className="h-4 w-4" /></button>
+    </div>
+  );
+  if (erro) return <>{cab}<p className="text-xs text-red-500">{erro}</p></>;
+  if (!f) return cab;
+
+  const vi = VINCULO_INFO[f.vinculo.tipo] || VINCULO_INFO.pendente;
+  const a = f.anuncio;
+  const nomes = f.nomesRecebidos;
+  return (
+    <>
+      {cab}
+      <div className="grid sm:grid-cols-3 gap-3 text-xs">
+        <div className={caixa}>
+          <p className={"text-[11px] uppercase tracking-wide mb-1 " + muted}>Cliente</p>
+          <p className="font-semibold">{f.nome || "Sem nome"}</p>
+          <p>{f.telefone ? <a className="text-blue-500 hover:underline" href={`https://wa.me/${f.telefone}`} target="_blank" rel="noreferrer">{fmtFone(f.telefone)}</a> : "—"}</p>
+          {f.email && <p className={"break-all " + muted}>{f.email}</p>}
+          <p className={muted}>{f.unidade || f.marca} · entrou {fmtDataHora(f.entrouEm)}</p>
+        </div>
+        <div className={caixa + " sm:col-span-2"}>
+          <p className={"text-[11px] uppercase tracking-wide mb-1 " + muted}>De onde veio</p>
+          <div className="flex flex-wrap items-center gap-2 mb-1.5">
+            <PlataformaBadge nome={f.plataforma} />
+            {f.origem && <span className={muted}>Followize: “{f.origem}”</span>}
+            <span className={"inline-block px-1.5 py-0.5 rounded text-[11px] font-semibold " + vi.cls}>{vi.label} · {f.vinculo.confianca}</span>
+          </div>
+          <p className="mb-2">{f.vinculo.explicacao}</p>
+          {a ? (
+            <div className="flex gap-3">
+              {a.thumbnail && <img src={a.thumbnail} alt="" className="h-20 w-20 rounded-md object-cover shrink-0" onError={(e) => { e.currentTarget.style.display = "none"; }} />}
+              <div className="min-w-0 space-y-0.5">
+                <p><span className={muted}>Campanha:</span> {a.campanha || "—"}</p>
+                <p><span className={muted}>Conjunto:</span> {a.conjunto || "—"}</p>
+                <p><span className={muted}>Anúncio:</span> <b>{a.nome}</b></p>
+                <p className={muted}>ID {a.adId} · investimento total {fmtBRL(a.gastoTotal)} · {fmtNum(a.leadsMeta)} leads no Meta</p>
+              </div>
+            </div>
+          ) : (nomes.anuncio || nomes.conjunto || nomes.campanha) ? (
+            <div className="space-y-0.5">
+              <p className={muted}>Nomes que chegaram do Followize:</p>
+              {nomes.campanha && <p><span className={muted}>Campanha:</span> {nomes.campanha}</p>}
+              {nomes.conjunto && <p><span className={muted}>Conjunto:</span> {nomes.conjunto}</p>}
+              {nomes.anuncio && <p><span className={muted}>Anúncio:</span> {nomes.anuncio}</p>}
+            </div>
+          ) : null}
+          <div className="flex flex-wrap gap-2 mt-2.5">
+            {f.followize.link && <a className={linkBtn} href={f.followize.link} target="_blank" rel="noreferrer">Abrir no Followize ↗</a>}
+            {a && a.linkMeta && <a className={linkBtn} href={a.linkMeta} target="_blank" rel="noreferrer">Abrir anúncio no Meta ↗</a>}
+          </div>
+        </div>
+      </div>
+
+      <div className={caixa + " text-xs"}>
+        <p className={"text-[11px] uppercase tracking-wide mb-2 " + muted}>Linha do tempo</p>
+        <ol className="space-y-1.5">
+          {f.linhaDoTempo.map((e, i) => (
+            <li key={i} className="flex flex-wrap items-center gap-2">
+              <span className="h-2 w-2 rounded-full shrink-0" style={{ background: (FUNIL_LEADS_ETAPAS.find((x) => x.id === e.etapa) || {}).cor || "#94a3b8" }} />
+              <b>{e.nome}</b>
+              <span className={muted}>{fmtDataHora(e.quando)} · fonte: {FONTE_NOME[e.fonte] || e.fonte}</span>
+              {e.valor ? <span>{fmtBRL(e.valor)}</span> : null}
+            </li>
+          ))}
+        </ol>
+      </div>
+
+      {f.meta && (
+        <div className={caixa + " text-xs"}>
+          <p className={"text-[11px] uppercase tracking-wide mb-2 " + muted}>Prova da origem — cadastro no formulário do Meta</p>
+          <dl className="grid grid-cols-[150px_1fr] gap-x-3 gap-y-0.5">
+            <dt className={muted}>Preenchido em</dt><dd>{fmtDataHora(f.meta.criadoEm)}</dd>
+            <dt className={muted}>Rede</dt><dd>{f.meta.rede || "—"}{f.meta.organico ? " (formulário orgânico, sem anúncio)" : ""}</dd>
+            <dt className={muted}>Página / formulário</dt><dd className="break-words">{[f.meta.pagina, f.meta.formulario].filter(Boolean).join(" › ") || "—"}</dd>
+            <dt className={muted}>Campanha</dt><dd className="break-words">{f.meta.campanha || "—"} {f.meta.ids.campanha && <span className={muted}>({f.meta.ids.campanha})</span>}</dd>
+            <dt className={muted}>Conjunto</dt><dd className="break-words">{f.meta.conjunto || "—"} {f.meta.ids.conjunto && <span className={muted}>({f.meta.ids.conjunto})</span>}</dd>
+            <dt className={muted}>Anúncio</dt><dd className="break-words">{f.meta.anuncio || "—"} {f.meta.ids.anuncio && <span className={muted}>({f.meta.ids.anuncio})</span>}</dd>
+            <dt className={muted}>ID do lead no Meta</dt><dd className="font-mono">{f.meta.leadId}</dd>
+          </dl>
+          {Object.keys(f.meta.respostas).length > 0 && (
+            <>
+              <p className={"mt-2 mb-1 " + muted}>Respostas do formulário:</p>
+              <dl className="grid grid-cols-[150px_1fr] gap-x-3 gap-y-0.5">
+                {Object.entries(f.meta.respostas).map(([k, v]) => (
+                  <React.Fragment key={k}><dt className={"break-words " + muted}>{k}</dt><dd className="break-words">{v}</dd></React.Fragment>
+                ))}
+              </dl>
+            </>
+          )}
+        </div>
+      )}
+
+      <div className={caixa + " text-xs"}>
+        <p className={"text-[11px] uppercase tracking-wide mb-2 " + muted}>Provas da origem — avisos recebidos do Followize</p>
+        {!f.followize.avisos.length && <p className={muted}>Nenhum aviso do Followize para este lead{f.meta ? " (ele veio direto do formulário do Meta)" : ""}.</p>}
+        <div className="space-y-3">
+          {f.followize.avisos.map((av, i) => (
+            <div key={i}>
+              <p className="font-semibold mb-1">{av.evento === "lead_criado" ? "Lead criado" : av.evento === "finalizacao" ? "Finalização" : "Proposta"} <span className={"font-normal " + muted}>· recebido {fmtDataHora(av.recebidoEm)}</span></p>
+              <dl className="grid grid-cols-[150px_1fr] gap-x-3 gap-y-0.5">
+                {Object.entries(av.campos).map(([k, v]) => (
+                  <React.Fragment key={k}><dt className={muted}>{k}</dt><dd className="whitespace-pre-wrap break-words">{String(v)}</dd></React.Fragment>
+                ))}
+              </dl>
+              {av.bruto && (
+                <>
+                  <button onClick={() => setVerBruto((s) => ({ ...s, [i]: !s[i] }))} className="mt-1 text-blue-500 hover:underline">{verBruto[i] ? "Esconder" : "Ver"} aviso original</button>
+                  {verBruto[i] && <pre className={"mt-1 p-2 rounded text-[11px] overflow-x-auto " + (dark ? "bg-black/40" : "bg-white border border-neutral-200")}>{(() => { try { return JSON.stringify(JSON.parse(av.bruto), null, 2); } catch (e) { return av.bruto; } })()}</pre>}
+                </>
+              )}
+            </div>
+          ))}
+        </div>
+        <p className={"mt-3 " + muted}>
+          Letalk: {f.letalk.contatos.length ? `contato ${f.letalk.contatos.join(", ")}` : "contato não encontrado"}
+          {f.letalk.conferidoEm ? ` · etiquetas lidas ${fmtDataHora(f.letalk.conferidoEm)}` : " · etiquetas ainda não lidas"}
+          {f.letalk.avisos.length ? ` · último aviso: ${f.letalk.avisos[0].tags}` : ""}
+        </p>
+      </div>
+    </>
+  );
+}
+
+function FunilLeadsDashboard({ token, dark, cardBg, mutedText, pushToast }) {
+  const [periodo, setPeriodo] = useState("mesAtual");
+  const [customStart, setCustomStart] = useState("");
+  const [customEnd, setCustomEnd] = useState("");
+  const [marcaFiltro, setMarcaFiltro] = useState("todas");
+  const [nivel, setNivel] = useState("marca");
+  const [dados, setDados] = useState(null);
+  const [loading, setLoading] = useState(true);
+  const [semId, setSemId] = useState([]);
+  const [verSemId, setVerSemId] = useState(false);
+  const [sortConfig, setSortConfig] = useState({ key: "lead", dir: "desc" });
+  const [drill, setDrill] = useState(null);
+  const [tipoMes, setTipoMes] = useState("fechado");
+  const [pixel, setPixel] = useState(null);
+
+  const range = useMemo(() => getFunilRange(tipoMes, periodo, customStart, customEnd), [tipoMes, periodo, customStart, customEnd]);
+  const inicioIso = dataParaIso(range.start), fimIso = dataParaIso(range.end);
+
+  useEffect(() => {
+    let vivo = true;
+    setLoading(true);
+    authJson(`/api/funil-leads?inicio=${inicioIso}&fim=${fimIso}`, token)
+      .then((d) => { if (vivo) setDados(d); })
+      .catch((e) => pushToast(e.message, "error"))
+      .finally(() => { if (vivo) setLoading(false); });
+    return () => { vivo = false; };
+  }, [inicioIso, fimIso]);
+  useEffect(() => { authJson("/api/funil-leads/anuncios-sem-id", token).then(setSemId).catch(() => {}); }, []);
+  useEffect(() => {
+    setPixel(null);
+    authJson(`/api/funil-leads/pixel?inicio=${inicioIso}&fim=${fimIso}`, token).then(setPixel).catch(() => {});
+  }, [inicioIso, fimIso]);
+
+  const marcas = useMemo(() => (dados ? [...new Set(dados.linhas.map((l) => l.marca))].sort() : []), [dados]);
+  const linhasMarca = useMemo(
+    () => (dados ? dados.linhas.filter((l) => marcaFiltro === "todas" || l.marca === marcaFiltro) : []),
+    [dados, marcaFiltro]
+  );
+  const total = useMemo(() => somarLinhasFunil(linhasMarca), [linhasMarca]);
+
+  const grupos = useMemo(() => {
+    const campos = FUNIL_LEADS_NIVEIS.find((n) => n.id === nivel).campos;
+    const mapa = new Map();
+    linhasMarca.forEach((l) => {
+      const chave = nivel === "anuncio" ? (l.ad_id || campos.map((c) => l[c]).join("|")) : campos.map((c) => l[c]).join("|");
+      if (!mapa.has(chave)) {
+        mapa.set(chave, {
+          chave, nome: l[campos[campos.length - 1]],
+          contexto: campos.slice(0, -1).map((c) => l[c]).filter((x) => x && x !== "—").join(" › "), linhas: [],
+        });
+      }
+      mapa.get(chave).linhas.push(l);
+    });
+    const lista = [...mapa.values()].map((g) => {
+      const s = somarLinhasFunil(g.linhas);
+      return { ...g, ...s, cpl: s.lead ? s.gasto / s.lead : Infinity, cpv: s.venda ? s.gasto / s.venda : Infinity };
+    });
+    const { key, dir } = sortConfig;
+    lista.sort((a, b) => {
+      const va = a[key], vb = b[key];
+      const r = typeof va === "string" ? va.localeCompare(vb) : (va === vb ? 0 : va > vb ? 1 : -1);
+      return dir === "asc" ? r : -r;
+    });
+    return lista;
+  }, [linhasMarca, nivel, sortConfig]);
+
+  const onSort = (key) => setSortConfig((s) => ({ key, dir: s.key === key && s.dir === "desc" ? "asc" : "desc" }));
+  const semIdFiltrado = semId.filter((a) => marcaFiltro === "todas" || a.marca === marcaFiltro);
+  const botao = (ativo) => "px-3 py-1.5 rounded-md text-xs font-semibold transition-colors " +
+    (ativo ? "bg-blue-600 text-white" : (dark ? "bg-neutral-800 text-neutral-300 hover:bg-neutral-700" : "bg-neutral-100 text-neutral-600 hover:bg-neutral-200"));
+  const inputCls = "px-2 py-1 rounded-md border text-xs " + (dark ? "bg-neutral-900 border-neutral-700 text-neutral-200" : "bg-white border-neutral-300");
+  const forte = dark ? "text-neutral-100" : "text-neutral-800";
+
+  const v = dados ? dados.vinculos : {};
+  const totalLeads = dados ? dados.meta.totalLeads : 0;
+  const ligadosExato = v.id || 0, ligadosNome = v.nome || 0;
+  const maxEtapa = Math.max(1, total.lead);
+
+  return (
+    <>
+      <div className={"neon-top rounded-xl border p-3 flex flex-wrap items-center gap-3 " + (dark ? "is-dark " : "") + cardBg} style={{ "--neon": "#10b981" }}>
+        <h2 className="text-sm font-bold flex items-center gap-1.5"><IconTarget className="h-4 w-4" /> Funil de Leads</h2>
+        <div className={"flex rounded-md p-0.5 " + (dark ? "bg-neutral-800" : "bg-neutral-100")}>
+          {[{ id: "fechado", label: "Mês fechado (01–30)" }, { id: "fiscal", label: "Mês fiscal (26–26)" }].map((t) => (
+            <button key={t.id} onClick={() => setTipoMes(t.id)}
+              className={"px-2.5 py-1 rounded text-xs font-semibold " + (tipoMes === t.id ? "bg-blue-600 text-white" : (dark ? "text-neutral-300" : "text-neutral-600"))}>{t.label}</button>
+          ))}
+        </div>
+        <div className="flex flex-wrap gap-1">
+          {[{ id: "mesAtual", label: "Mês Atual" }, { id: "mesAnterior", label: "Mês Anterior" }, { id: "custom", label: "Customizado" }].map((p) => (
+            <button key={p.id} onClick={() => setPeriodo(p.id)} className={botao(periodo === p.id)}>{p.label}</button>
+          ))}
+        </div>
+        {periodo === "custom" && (
+          <span className="flex items-center gap-1.5">
+            <input type="date" value={customStart} onChange={(e) => setCustomStart(e.target.value)} className={inputCls} />
+            <span className={"text-xs " + mutedText}>até</span>
+            <input type="date" value={customEnd} onChange={(e) => setCustomEnd(e.target.value)} className={inputCls} />
+          </span>
+        )}
+        <span className={"text-xs " + mutedText}>{fmtDateShort(range.start)} – {fmtDateShort(range.end)}</span>
+        <select value={marcaFiltro} onChange={(e) => setMarcaFiltro(e.target.value)} className={inputCls + " ml-auto"}>
+          <option value="todas">Todas as marcas</option>
+          {marcas.map((m) => <option key={m} value={m}>{m}</option>)}
+        </select>
+      </div>
+
+      {loading && !dados ? <div className={"text-sm " + mutedText}>Carregando…</div> : dados && (
+        <>
+          {totalLeads === 0 && (
+            <div className={"rounded-lg border px-3 py-2 text-xs " + (dark ? "bg-amber-500/5 border-amber-500/20 text-amber-400" : "bg-amber-50 border-amber-200 text-amber-700")}>
+              Nenhum lead recebido do Followize neste período. Os leads entram pelo aviso (webhook) do Followize — enquanto o FEFO não estiver publicado na internet, o Followize não consegue avisar.
+            </div>
+          )}
+
+          <div className={"rounded-xl border p-4 " + cardBg + (loading ? " opacity-60" : "")}>
+            <div className="flex flex-wrap items-baseline justify-between gap-2 mb-3">
+              <h3 className="text-sm font-bold">{marcaFiltro === "todas" ? "Todas as marcas" : marcaFiltro}</h3>
+              <span className={"text-xs " + mutedText}>
+                Investimento Meta no período: <b className={forte}>{fmtBRL(total.gasto)}</b>
+                {total.valor_vendas > 0 && <> · Vendas informadas: <b className={forte}>{fmtBRL(total.valor_vendas)}</b></>}
+              </span>
+            </div>
+            <div className="space-y-2">
+              {FUNIL_LEADS_ETAPAS.map((e) => {
+                // "Não respondeu" vem só do total do pixel (sem lead/marca): número final, sem detalhe nem clique.
+                const totalPixel = e.semFonte && marcaFiltro === "todas" && pixel && pixel.disponivel ? pixel.etapas.nao_respondeu || 0 : 0;
+                const n = e.semFonte ? totalPixel : total[e.id];
+                const clicavel = n && !e.semFonte;
+                return (
+                  <div key={e.id} onClick={() => clicavel && setDrill({ etapa: e.id, chaves: null, marca: marcaFiltro === "todas" ? null : marcaFiltro, titulo: marcaFiltro === "todas" ? "Todas as marcas" : marcaFiltro })}
+                    title={clicavel ? "Clique para ver os leads" : e.semFonte && n ? "Total de eventos 'Não Responderam' que os bots da Letalk mandaram ao pixel do Meta no período." : undefined}
+                    className={"grid grid-cols-[100px_1fr_140px] sm:grid-cols-[130px_1fr_200px] items-center gap-3 rounded-md " + (clicavel ? "cursor-pointer " + (dark ? "hover:bg-neutral-800/50" : "hover:bg-neutral-50") : "")}>
+                    <span className="text-xs font-semibold">{e.label}</span>
+                    <div className={"h-7 rounded-md overflow-hidden " + (dark ? "bg-neutral-800" : "bg-neutral-100")}>
+                      <div className={"h-full rounded-md flex items-center text-xs font-bold text-white transition-all " + (n ? "px-2" : "")}
+                        style={{ width: Math.min(100, (n / maxEtapa) * 100) + "%", background: e.cor, minWidth: n ? "2.5rem" : 0 }}>
+                        {n ? fmtNum(n) : ""}
+                      </div>
+                    </div>
+                    <span className={"text-xs text-right " + mutedText}>
+                      {e.semFonte ? (
+                        n ? <>total geral · pixel do Meta</>
+                          : marcaFiltro === "todas" ? "sem dado do pixel" : "só no total de todas as marcas"
+                      ) : (
+                        <>{e.id === "lead" ? "100%" : pctDe(n, total.lead)} · <b className={forte}>{custoPor(total.gasto, n)}</b> {e.id === "lead" ? "por lead" : "cada"}</>
+                      )}
+                    </span>
+                  </div>
+                );
+              })}
+            </div>
+            <div className={"mt-3 pt-3 border-t text-xs flex flex-wrap gap-x-4 gap-y-1 " + mutedText + (dark ? " border-neutral-800" : " border-neutral-200")}>
+              <span>Ligados ao anúncio pelo ID: <b>{pctDe(ligadosExato, totalLeads)}</b></span>
+              <span>Pelo nome: <b>{pctDe(ligadosNome, totalLeads)}</b></span>
+              <span>Sem anúncio identificado: <b>{pctDe(totalLeads - ligadosExato - ligadosNome, totalLeads)}</b></span>
+              <span>Etiquetas da Letalk: <b>{dados.meta.letalkAtivo ? (dados.meta.ultimaLeituraLetalk ? "lidas " + tempoRelativo(dados.meta.ultimaLeituraLetalk) : "ligadas, nenhuma leitura ainda") : "desligadas"}</b></span>
+            </div>
+          </div>
+
+          <OrigemPizza origens={dados.origens || []} marcaFiltro={marcaFiltro} dark={dark} cardBg={cardBg} mutedText={mutedText}
+            onAbrir={(etapa, plataforma) => setDrill({ etapa, plataforma, chaves: null, marca: marcaFiltro === "todas" ? null : marcaFiltro,
+              titulo: marcaFiltro === "todas" ? "Todas as marcas" : marcaFiltro })} />
+
+          {semIdFiltrado.length > 0 && (
+            <div className={"rounded-lg border px-3 py-2 text-xs " + (dark ? "bg-sky-500/5 border-sky-500/20 text-sky-300" : "bg-sky-50 border-sky-200 text-sky-800")}>
+              <button onClick={() => setVerSemId((x) => !x)} className="w-full flex items-center gap-2 text-left font-semibold">
+                <IconAlertCircle className="h-3.5 w-3.5 shrink-0" />
+                {semIdFiltrado.length} anúncio(s) ativo(s) sem "| ID" no nome — os leads deles são ligados só pelo nome.
+                <IconChevronDown className={"h-3.5 w-3.5 ml-auto shrink-0 transition-transform" + (verSemId ? " rotate-180" : "")} />
+              </button>
+              {verSemId && (
+                <ul className="mt-2 space-y-1 max-h-60 overflow-auto">
+                  {semIdFiltrado.map((a) => (
+                    <li key={a.ad_id} className="flex flex-wrap gap-x-2">
+                      <span className="opacity-70">{a.marca}</span>
+                      <span className="font-medium">{a.anuncio}</span>
+                      <span className="font-mono opacity-80">→ acrescentar: | ID {a.ad_id}</span>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          )}
+
+          <div className={"rounded-xl border p-4 " + cardBg}>
+            <div className="flex flex-wrap items-center gap-2 mb-3">
+              <h3 className="text-sm font-bold mr-2">Por</h3>
+              {FUNIL_LEADS_NIVEIS.map((n) => <button key={n.id} onClick={() => setNivel(n.id)} className={botao(nivel === n.id)}>{n.label}</button>)}
+            </div>
+            {grupos.length === 0 ? <div className={"text-xs " + mutedText}>Nada no período.</div> : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-xs">
+                  <thead className={"text-left " + mutedText}>
+                    <tr>
+                      <SortableTh label={FUNIL_LEADS_NIVEIS.find((n) => n.id === nivel).label} sortKey="nome" sortConfig={sortConfig} onSort={onSort} />
+                      <SortableTh label="Investimento" sortKey="gasto" sortConfig={sortConfig} onSort={onSort} />
+                      <SortableTh label="Leads" sortKey="lead" sortConfig={sortConfig} onSort={onSort} />
+                      <SortableTh label="Custo/lead" sortKey="cpl" sortConfig={sortConfig} onSort={onSort} />
+                      <SortableTh label="Simulação" sortKey="simulacao" sortConfig={sortConfig} onSort={onSort} />
+                      <SortableTh label="Test drive" sortKey="test_drive" sortConfig={sortConfig} onSort={onSort} />
+                      <SortableTh label="Venda" sortKey="venda" sortConfig={sortConfig} onSort={onSort} />
+                      <SortableTh label="Custo/venda" sortKey="cpv" sortConfig={sortConfig} onSort={onSort} />
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {grupos.map((g) => (
+                      <tr key={g.chave} className={"border-t align-top " + (dark ? "border-neutral-800" : "border-neutral-100")}>
+                        <td className="py-2 pr-3 max-w-[340px]">
+                          <div className="font-semibold break-words">{g.nome}</div>
+                          {g.contexto && <div className={"text-[11px] break-words " + mutedText}>{g.contexto}</div>}
+                        </td>
+                        <td className="py-2 pr-3 whitespace-nowrap">{g.gasto ? fmtBRL(g.gasto) : "—"}</td>
+                        <td className="py-2 pr-3 font-semibold">
+                          <button className="hover:underline text-blue-500" onClick={() => setDrill({ etapa: "lead", chaves: g.linhas.map((l) => l.chave), titulo: [g.contexto, g.nome].filter(Boolean).join(" › ") })}>{fmtNum(g.lead)}</button>
+                        </td>
+                        <td className="py-2 pr-3 whitespace-nowrap">{custoPor(g.gasto, g.lead)}</td>
+                        {["simulacao", "test_drive", "venda"].map((et) => (
+                          <td key={et} className="py-2 pr-3 whitespace-nowrap">
+                            {g[et] ? (
+                              <button className="hover:underline" onClick={() => setDrill({ etapa: et, chaves: g.linhas.map((l) => l.chave), titulo: [g.contexto, g.nome].filter(Boolean).join(" › ") })}>
+                                <span className="text-blue-500 font-semibold">{fmtNum(g[et])}</span> <span className={mutedText}>({pctDe(g[et], g.lead)})</span>
+                              </button>
+                            ) : <span className={mutedText}>—</span>}
+                          </td>
+                        ))}
+                        <td className="py-2 pr-3 whitespace-nowrap">{custoPor(g.gasto, g.venda)}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+            <p className={"mt-3 text-[11px] " + mutedText}>
+              Clique numa barra do funil ou num número da tabela para ver os leads e de onde cada um veio.
+              Conta por safra: leads que entraram no período e até onde chegaram, mesmo que a etapa tenha acontecido depois.
+              Simulação e test drive vêm das etiquetas da Letalk; venda vem do Followize (ou da etiqueta VENDA).
+            </p>
+          </div>
+        </>
+      )}
+      <FunilLeadsModal drill={drill} inicio={inicioIso} fim={fimIso} token={token} dark={dark} onClose={() => setDrill(null)} />
+    </>
+  );
+}
+
 function FunilVendasDashboard({ token, dark, cardBg, mutedText, pushToast, permissoes }) {
   const [marcaFiltro, setMarcaFiltro] = useState("todas");
   const [periodo, setPeriodo] = useState("mesAtual");
@@ -3755,6 +4416,7 @@ const NOTIFICACAO_ESTILO = {
   publico_sobreposto: { IconComp: IconUsers, cor: "text-indigo-500" },
   gasto_sem_marca: { IconComp: IconAlertTriangle, cor: "text-amber-500" },
   orcamento_subutilizado: { IconComp: IconGauge, cor: "text-cyan-500" },
+  anuncio_sem_id: { IconComp: IconTarget, cor: "text-sky-500" },
 };
 
 function tempoRelativo(iso) {
@@ -4195,13 +4857,19 @@ function RavieraDashboard({ token, role, email, nome, permissoes, justLoggedIn, 
           </div>
           <div className="flex items-center gap-2 flex-wrap relative">
             <div className="relative">
+              {SOMENTE_META ? (
+                <span className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-xs font-semibold bg-blue-600 text-white border-blue-600">
+                  Meta Ads
+                </span>
+              ) : (
               <button onClick={() => setDashboardMenuOpen((v) => !v)}
                 className={"flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-xs font-semibold " +
                   (view !== "config" ? "bg-blue-600 text-white border-blue-600" : (dark ? "bg-neutral-900 border-neutral-800 text-neutral-200" : "bg-white border-neutral-200 text-neutral-700"))}>
-                {view === "google" ? "Google Ads" : view === "funil" ? "Informações Gerais" : view === "redes" ? "Redes Sociais" : view === "concorrencia" ? "Insights da Concorrência" : "Meta Ads"}
+                {view === "google" ? "Google Ads" : view === "funil" ? "Informações Gerais" : view === "funilLeads" ? "Funil de Leads" : view === "redes" ? "Redes Sociais" : view === "concorrencia" ? "Insights da Concorrência" : "Meta Ads"}
                 <IconChevronDown className={"h-3.5 w-3.5 transition-transform" + (dashboardMenuOpen ? " rotate-180" : "")} />
               </button>
-              {dashboardMenuOpen && (
+              )}
+              {!SOMENTE_META && dashboardMenuOpen && (
                 <>
                   <div className="fixed inset-0 z-10" onClick={() => setDashboardMenuOpen(false)} />
                   <div className={"absolute left-0 top-11 z-20 w-44 rounded-lg border shadow-xl overflow-hidden " + (dark ? "bg-neutral-900 border-neutral-800" : "bg-white border-neutral-200")}>
@@ -4217,6 +4885,12 @@ function RavieraDashboard({ token, role, email, nome, permissoes, justLoggedIn, 
                       <button onClick={() => { setView("funil"); setDashboardMenuOpen(false); }}
                         className={"w-full text-left px-3 py-2 text-xs font-semibold " + (view === "funil" ? "bg-blue-600 text-white" : (dark ? "text-neutral-200 hover:bg-neutral-800" : "text-neutral-700 hover:bg-neutral-100"))}>
                         Informações Gerais
+                      </button>
+                    )}
+                    {permissoes.verFunil && (
+                      <button onClick={() => { setView("funilLeads"); setDashboardMenuOpen(false); }}
+                        className={"w-full text-left px-3 py-2 text-xs font-semibold " + (view === "funilLeads" ? "bg-blue-600 text-white" : (dark ? "text-neutral-200 hover:bg-neutral-800" : "text-neutral-700 hover:bg-neutral-100"))}>
+                        Funil de Leads
                       </button>
                     )}
                     <button onClick={() => { setView("redes"); setDashboardMenuOpen(false); }}
@@ -4248,6 +4922,8 @@ function RavieraDashboard({ token, role, email, nome, permissoes, justLoggedIn, 
           <GoogleAdsDashboard token={token} dark={dark} cardBg={cardBg} mutedText={mutedText} pushToast={pushToast} permissoes={permissoes} />
         ) : view === "funil" && permissoes.verFunil ? (
           <FunilVendasDashboard token={token} dark={dark} cardBg={cardBg} mutedText={mutedText} pushToast={pushToast} permissoes={permissoes} />
+        ) : view === "funilLeads" && permissoes.verFunil ? (
+          <FunilLeadsDashboard token={token} dark={dark} cardBg={cardBg} mutedText={mutedText} pushToast={pushToast} />
         ) : view === "redes" ? (
           <RedesSociaisDashboard token={token} dark={dark} cardBg={cardBg} mutedText={mutedText} pushToast={pushToast} />
         ) : view === "concorrencia" ? (

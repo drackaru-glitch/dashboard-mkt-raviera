@@ -165,14 +165,14 @@ def main():
 
     print("Vou abrir o navegador na tela de autorizacao do Google.")
     print("Entre com a conta Google que administra a conta gerenciadora (MCC) do Google Ads e clique em 'Permitir'.")
-    print("Aguardando ate 5 minutos...\n")
+    print("Aguardando ate 15 minutos...\n")
     try:
         creds = flow.run_local_server(
             port=PORTA,
             open_browser=True,
             access_type="offline",  # sem isso o Google nao devolve refresh token
             prompt="consent",  # forca o refresh token novo mesmo se ja tinha autorizado antes
-            timeout_seconds=300,
+            timeout_seconds=900,
             authorization_prompt_message="Se o navegador nao abriu, acesse: {url}",
             success_message="Autorizado! Pode fechar esta aba e voltar para a janela do FEFO.",
         )

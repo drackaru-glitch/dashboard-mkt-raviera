@@ -10,7 +10,10 @@ from pathlib import Path
 
 import httpx
 
-MEDIA_DIR = Path(__file__).resolve().parent.parent / "media"
+from app.paths import FROZEN, app_dir
+
+# Mesma regra de main.py: empacotado, media/ mora do lado do .exe; do código, em backend/media.
+MEDIA_DIR = (app_dir() / "media") if FROZEN else (app_dir() / "backend" / "media")
 
 
 def _extensao_por_content_type(content_type: str) -> str:

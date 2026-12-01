@@ -25,6 +25,7 @@ CONTAS_TOKEN_PESSOAL = {
     "act_325615852349556",  # Jeep Porto Velho
     "act_1509957959383806",  # Jeep Ji-Parana
     "act_1104077297007171",  # Jeep Rio Branco
+    "act_1356424569467914",  # Denza Campo Grande (token do sistema não tem acesso)
 }
 
 # Tokens do Instagram ficam por conta (app.models.InstagramAccount.access_token), não aqui —
@@ -64,6 +65,22 @@ FOLLOWIZE_WEBHOOK_TOKEN = os.environ.get("FOLLOWIZE_WEBHOOK_TOKEN", "").strip()
 # Mesma ideia, pro bloco de "Enviar Webhook" configurado no bot da Letalk — a documentação
 # deles confirma que não mandam token nem cabeçalho nenhum, só o corpo em JSON.
 LETALK_WEBHOOK_TOKEN = os.environ.get("LETALK_WEBHOOK_TOKEN", "").strip()
+
+# Leitura das etiquetas da Letalk direto da API interna do painel (a mesma que a tela usa), sem
+# mexer nos bots da empresa. A Letalk não tem chave de API oficial: o acesso é o cookie de
+# sessão "x-account-auth-token" de um usuário logado. PROVISÓRIO: hoje é a sessão da Karol,
+# até existir um usuário só do FEFO. Vazio = leitura desligada. O FEFO só faz GET (nunca grava
+# nada na Letalk) e com limite de consultas por rodada, pra não pesar na conta de ninguém.
+LETALK_SESSION_TOKEN = os.environ.get("LETALK_SESSION_TOKEN", "").strip()
+
+# Token de USUÁRIO do Felipe (app Integração Dashboard Raviera) com leads_retrieval: o único que
+# enxerga as 26 páginas, espalhadas em 10 empresas — o usuário do sistema só vê as 5 da empresa
+# BMW/Consórcio. Não expira, mas o acesso aos dados vence a cada ~90 dias (28/02/2027 no token
+# de 30/11/2026): renovar no Explorador da Graph API + Depurador ("Estender token").
+META_LEADS_TOKEN = os.environ.get("META_LEADS_TOKEN", "").strip()
+LETALK_API_URL = "https://inbox-api.appdot.letalk.com.br"
+LETALK_MAX_CONSULTAS_POR_RODADA = 300
+LETALK_PAUSA_ENTRE_CONSULTAS = 1.0  # segundos
 
 ADMIN_EMAIL = os.environ.get("ADMIN_EMAIL", "admin@raviera.local")
 ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", "troque-esta-senha")

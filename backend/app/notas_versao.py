@@ -5,6 +5,12 @@ versão; versão sem entrada aqui usa o texto genérico (ver `app.main._checar_n
 """
 
 NOTAS_VERSAO: dict[str, str] = {
+    "0.60": (
+        "Novo: aba Funil de Leads — Lead → Simulação → Test drive → Venda por marca, campanha e "
+        "anúncio, com mês fechado ou fiscal (26 a 26), pizza de origem e a ficha de cada lead com a "
+        "prova de onde ele veio. Leads dos formulários do Meta entram de hora em hora; simulação e "
+        "test drive vêm das etiquetas da Letalk. Land Rover Vitória e Denza viraram marcas."
+    ),
     "0.59": (
         "Novo: tabela Comparativo por Marca (aparece ao escolher Comparativo), relatório do dia "
         "anterior guardado no histórico, edição de marcas em Configuração e alerta de saldo por conta. "

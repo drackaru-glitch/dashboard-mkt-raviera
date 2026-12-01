@@ -32,6 +32,9 @@ Todos os tipos abaixo são derivados de dados que a sincronização já buscou d
     gasto ≈ 0) — as campanhas param de veicular. Gerado depois da sincronização do Google.
   - token_saude: token do Meta/Instagram inválido ou perto de vencer.
   - falha_sync: alguma parte da sincronização (Meta, Google, Instagram...) falhou.
+  - anuncio_sem_id: anúncio que gastou nos últimos dias sem "| ID <número>" no fim do nome — o
+    padrão do funil de leads desde 30/11/2026 (ver app.funil_leads). No máximo um por marca por
+    semana, pra lembrar sem virar ruído enquanto a nomenclatura é ajustada.
 
 O tipo "versao" é gerado à parte por app.notas_versao/_checar_nova_versao no startup do
 backend, não aqui — não depende de sincronização nenhuma.
@@ -605,6 +608,41 @@ def gerar_alertas_orcamento_zerado(db: Session) -> int:
             )
             criadas += 1
         brand.ultimo_orcamento_real_zerado = zerado
+    return criadas
+
+
+ANUNCIO_SEM_ID_DIAS = 3
+ANUNCIO_SEM_ID_REPETIR_DIAS = 7
+
+
+def gerar_alertas_anuncio_sem_id(db: Session) -> int:
+    from app.funil_leads import extrair_id_anuncio
+    from app.models import AdDailyMetric
+
+    desde = date.today() - timedelta(days=ANUNCIO_SEM_ID_DIAS)
+    sem_id: dict[int, dict[str, str]] = {}
+    for m in db.query(AdDailyMetric).filter(AdDailyMetric.data >= desde, AdDailyMetric.gasto > 0):
+        if not extrair_id_anuncio(m.nome_anuncio):
+            sem_id.setdefault(m.brand_id, {})[m.ad_id] = m.nome_anuncio or m.ad_id
+    criadas = 0
+    limite = datetime.utcnow() - timedelta(days=ANUNCIO_SEM_ID_REPETIR_DIAS)
+    for brand_id, anuncios in sem_id.items():
+        recente = db.query(Notificacao).filter(
+            Notificacao.tipo == "anuncio_sem_id", Notificacao.brand_id == brand_id, Notificacao.criado_em >= limite
+        ).first()
+        brand = db.get(Brand, brand_id)
+        if recente or not brand:
+            continue
+        nomes = sorted(anuncios.values())
+        exemplos = "; ".join(n[:50] for n in nomes[:3]) + (f" e mais {len(nomes) - 3}" if len(nomes) > 3 else "")
+        db.add(Notificacao(
+            tipo="anuncio_sem_id",
+            titulo=f"{len(nomes)} anúncio(s) sem ID no nome: {brand.nome}",
+            mensagem=f'Coloque "| ID <id do anúncio>" no fim do nome pra ligar os leads ao anúncio certo. Ex.: {exemplos}',
+            brand_id=brand_id,
+        ))
+        db.flush()  # a sessão não faz autoflush: sem isto, outra chamada antes do commit duplicaria
+        criadas += 1
     return criadas
 
 

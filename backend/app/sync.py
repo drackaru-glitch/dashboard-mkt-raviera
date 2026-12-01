@@ -56,7 +56,9 @@ if not META_DEMO_MODE:
 if not GOOGLE_ADS_DEMO_MODE:
     from app import google_ads_client
 
-from app import geocoding, historico, instagram_client, media_cache, news_client, notificacoes, social_client
+from app import (
+    funil_leads, geocoding, historico, instagram_client, media_cache, news_client, notificacoes, social_client,
+)
 
 _sync_lock = threading.Lock()
 _sync_started_at: float | None = None
@@ -299,6 +301,7 @@ def _sync_meta_account(
         for brand in account_brands:
             brand_rows = [r for r in ads_daily if _brand_matches_campaign(brand, r["campaign_name"])]
             _upsert_ad_daily_metrics(db, brand.id, brand_rows, since_criativos)
+            funil_leads.atualizar_cadastro_anuncios(db, brand.id, brand_rows)
 
     return dias_sincronizados
 
@@ -406,6 +409,27 @@ def _sync_all(db: Session, days: int = DIAS_JANELA_SYNC_PADRAO) -> dict:
             falhas.append(f"{account.nome}: {exc}")
             print(f"[sync] falha ao gravar conta Meta '{account.nome}' ({account.meta_account_id}): {exc}")
 
+    # O cadastro de anúncios acabou de ser atualizado: leads do Followize que ainda não tinham
+    # anúncio (ou tinham mais de um candidato) tentam de novo.
+    try:
+        resolvidos = funil_leads.revincular_pendentes(db)
+        db.commit()
+        if resolvidos:
+            print(f"[sync] {resolvidos} lead(s) ligados ao anúncio nesta sincronização")
+    except Exception as exc:
+        db.rollback()
+        print(f"[sync] falha ao religar leads aos anúncios: {exc}")
+
+    # Leads novos dos formulários do Meta (só os formulários que mudaram — ver app.meta_leads).
+    try:
+        from app import meta_leads
+        r = meta_leads.ler_leads_meta(db)
+        print(f"[sync] leads do Meta: {r['leads_novos']} novos, {r['leads_completados']} completados, "
+              f"{r['formularios_lidos']}/{r['formularios']} formulários lidos" + (f" — parou: {r['parou']}" if r["parou"] else ""))
+    except Exception as exc:
+        db.rollback()
+        print(f"[sync] falha ao ler leads do Meta: {exc}")
+
     try:
         alertas_saldo = notificacoes.gerar_alertas_saldo(db)
         alertas_gasto = notificacoes.gerar_alertas_gasto_anomalo(db)
@@ -413,15 +437,19 @@ def _sync_all(db: Session, days: int = DIAS_JANELA_SYNC_PADRAO) -> dict:
         alertas_performance = notificacoes.gerar_alertas_alta_performance(db)
         alertas_subutilizado = notificacoes.gerar_alertas_orcamento_subutilizado(db)
         alertas_orcamento = notificacoes.gerar_alertas_orcamento_zerado(db)
+        # Desligado em 01/12/2026 (Felipe): os leads do funil vêm dos formulários do Meta, que já
+        # trazem o ad_id exato — o "| ID" no nome só servia pro aviso do Followize, que não chega
+        # ao FEFO. Religar se o FEFO passar a receber o Followize ou campanhas de WhatsApp.
+        alertas_sem_id = 0  # notificacoes.gerar_alertas_anuncio_sem_id(db)
         db.commit()
         total_alertas = (
-            alertas_saldo + alertas_gasto + alertas_leads + alertas_performance + alertas_subutilizado + alertas_orcamento
+            alertas_saldo + alertas_gasto + alertas_leads + alertas_performance + alertas_subutilizado + alertas_orcamento + alertas_sem_id
         )
         if total_alertas:
             print(
                 f"[sync] notificações geradas: {alertas_saldo} de saldo crítico, {alertas_gasto} de gasto fora "
                 f"da curva, {alertas_leads} de queda de leads, {alertas_performance} de alta performance, "
-                f"{alertas_subutilizado} de orçamento subutilizado, {alertas_orcamento} de orçamento zerado"
+                f"{alertas_subutilizado} de orçamento subutilizado, {alertas_orcamento} de orçamento zerado, {alertas_sem_id} de anúncio sem ID"
             )
     except Exception as exc:
         db.rollback()

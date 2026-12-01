@@ -9,6 +9,7 @@ from sqlalchemy import (
     Date,
     DateTime,
     ForeignKey,
+    Text,
     UniqueConstraint,
 )
 from sqlalchemy.orm import relationship
@@ -394,6 +395,110 @@ class LetalkMarcaMap(Base):
     brand_id = Column(Integer, ForeignKey("brands.id"), nullable=False)
 
     brand = relationship("Brand")
+
+
+class AnuncioMeta(Base):
+    """Cadastro de cada anúncio do Meta com o conjunto e a campanha dele — é o que liga um lead
+    do Followize (que só traz NOMES de anúncio/conjunto/campanha) ao anúncio de verdade.
+
+    Diferente do AdDailyMetric, nada aqui é apagado quando o anúncio sai da janela de
+    sincronização: um lead de três meses atrás ainda precisa achar o anúncio que o gerou.
+    Preenchido a cada sincronização a partir da mesma chamada que já busca os criativos."""
+
+    __tablename__ = "anuncios_meta"
+
+    id = Column(Integer, primary_key=True)
+    ad_id = Column(String, unique=True, nullable=False, index=True)
+    brand_id = Column(Integer, ForeignKey("brands.id"), nullable=True)
+    nome_anuncio = Column(String, nullable=True)
+    adset_id = Column(String, nullable=True)
+    nome_conjunto = Column(String, nullable=True)
+    campaign_id = Column(String, nullable=True)
+    nome_campanha = Column(String, nullable=True)
+    atualizado_em = Column(DateTime, default=datetime.utcnow)
+
+    brand = relationship("Brand")
+
+
+class Lead(Base):
+    """Um lead de formulário do Meta, do jeito que chegou pelo Followize, já ligado ao anúncio
+    que o gerou. As etapas por que ele passou ficam em LeadEvento — aqui é só o cadastro.
+
+    `vinculo` diz COMO chegamos ao anúncio, pra tela poder separar o que é certeza do que é
+    aproximação:
+      "id"         — o nome do anúncio tinha "ID <número>" (padrão adotado em 30/11/2026)
+      "nome"       — sem ID; um único anúncio bate por campanha + conjunto + nome
+      "ambiguo"    — sem ID e mais de um anúncio bate pelos nomes (ad_id fica nulo)
+      "pendente"   — nenhum anúncio do cadastro bate ainda; tenta de novo a cada sincronização
+      "sem_anuncio"— o lead não veio de anúncio (WhatsApp direto, site...)
+    """
+
+    __tablename__ = "leads"
+
+    id = Column(Integer, primary_key=True)
+    followize_lead_id = Column(String, unique=True, nullable=True, index=True)
+    telefone = Column(String, nullable=True, index=True)  # 55 + DDD + número, só dígitos
+    nome = Column(String, nullable=True)
+    email = Column(String, nullable=True)
+    brand_id = Column(Integer, ForeignKey("brands.id"), nullable=True)
+    unidade = Column(String, nullable=True)  # nome do time/unidade no Followize
+    origem = Column(String, nullable=True)  # ex.: "Instagram lead ads"
+    nome_campanha = Column(String, nullable=True)
+    nome_conjunto = Column(String, nullable=True)
+    nome_anuncio = Column(String, nullable=True)
+    ad_id = Column(String, nullable=True, index=True)
+    vinculo = Column(String, nullable=False, default="pendente")
+    criado_em = Column(DateTime, nullable=False, default=datetime.utcnow)  # quando o lead entrou
+    atualizado_em = Column(DateTime, default=datetime.utcnow)
+    # Contato(s) da Letalk com o mesmo telefone (ids separados por vírgula — às vezes o mesmo
+    # número está cadastrado duas vezes) e quando as etiquetas dele foram lidas pela última vez.
+    letalk_client_ids = Column(String, nullable=True)
+    letalk_conferido_em = Column(DateTime, nullable=True)
+    # Lead lido direto do formulário do Meta (app.meta_leads): id do lead no Meta, formulário de
+    # origem e o lead como o Meta devolveu (prova da origem, mostrada na ficha).
+    meta_lead_id = Column(String, nullable=True, unique=True, index=True)
+    meta_form_id = Column(String, nullable=True)
+    meta_bruto = Column(Text, nullable=True)
+
+    brand = relationship("Brand")
+    eventos = relationship("LeadEvento", back_populates="lead", cascade="all, delete-orphan")
+
+
+class LeadEvento(Base):
+    """Uma etapa que o lead atingiu, com data e de onde veio a informação. Cada etapa conta uma
+    vez só por lead (a primeira vez que aconteceu) — o funil conta leads, não repetições.
+
+    Etapas: "lead", "nao_respondeu", "simulacao", "test_drive", "proposta", "venda", "perdido".
+    Simulação e test drive são independentes, não degraus: um lead pode ter só uma delas."""
+
+    __tablename__ = "lead_eventos"
+    __table_args__ = (UniqueConstraint("lead_id", "etapa", name="uq_lead_etapa"),)
+
+    id = Column(Integer, primary_key=True)
+    lead_id = Column(Integer, ForeignKey("leads.id"), nullable=False, index=True)
+    etapa = Column(String, nullable=False)
+    ocorrido_em = Column(DateTime, nullable=False, default=datetime.utcnow)
+    fonte = Column(String, nullable=False)  # "followize" | "letalk" | "sistema"
+    valor = Column(Float, nullable=True)  # só na venda, quando o Followize manda
+    criado_em = Column(DateTime, default=datetime.utcnow)
+
+    lead = relationship("Lead", back_populates="eventos")
+
+
+class MetaLeadForm(Base):
+    """Formulário de lead de uma página do Meta e quantos leads ele tinha na última leitura — a
+    leitura (app.meta_leads) só busca os leads de um formulário quando essa contagem muda, pra não
+    gastar centenas de chamadas por rodada com formulário parado."""
+
+    __tablename__ = "meta_lead_forms"
+
+    form_id = Column(String, primary_key=True)
+    page_id = Column(String, nullable=False)
+    page_nome = Column(String, nullable=True)
+    nome = Column(String, nullable=True)
+    leads_count = Column(Integer, nullable=True)
+    lido_ate = Column(DateTime, nullable=True)  # created_time (UTC) do lead mais novo já gravado
+    verificado_em = Column(DateTime, nullable=True)
 
 
 class GoogleAccountCache(Base):

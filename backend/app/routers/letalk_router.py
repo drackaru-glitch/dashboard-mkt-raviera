@@ -11,14 +11,16 @@ mapeado depois pra uma marca nossa em LetalkMarcaMap (ver app.models, preenchido
 Configuração). Enquanto um fluxo não tiver esse campo, o evento ainda é gravado, só que sem
 marca — nada se perde.
 
-Por enquanto só grava o evento bruto (mesma estratégia adotada pro Followize): a Letalk manda
-o estado ATUAL de todas as tags do contato a cada disparo, não um "diff" de qual tag mudou
-agora — a agregação por marca/dia vem depois que virmos payloads reais chegando.
+Cada aviso é gravado bruto e depois aplicado no funil por lead (app.funil_leads.processar_letalk),
+ligado ao lead pelo telefone. A Letalk manda o estado ATUAL de todas as tags do contato a cada
+disparo, não um "diff" de qual tag mudou agora — o funil resolve isso gravando cada etapa só na
+primeira vez em que a etiqueta aparece.
 """
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from sqlalchemy.orm import Session
 
+from app import funil_leads
 from app.config import LETALK_WEBHOOK_TOKEN
 from app.database import get_db
 from app.models import LetalkLeadEvent, LetalkMarcaMap
@@ -56,10 +58,20 @@ async def webhook_evento(request: Request, token: str | None = None, db: Session
         nome=payload.get("first_name"),
         email=payload.get("email"),
         marca_nome=marca_nome,
-        tags=payload.get("tags"),
+        # Lista vira texto separado por vírgula — gravar a lista direto na coluna de texto
+        # quebrava o insert inteiro.
+        tags=", ".join(funil_leads.ler_tags(payload.get("tags"))) or None,
         brand_id=_resolver_brand_id(db, marca_nome),
         payload_bruto=raw_body,
     )
     db.add(registro)
     db.commit()
+
+    # Mesma regra do Followize: o aviso bruto já está salvo; se não entrar no funil, nada se perde.
+    try:
+        funil_leads.processar_letalk(db, payload)
+        db.commit()
+    except Exception as exc:
+        db.rollback()
+        print(f"[letalk] aviso {registro.id} salvo, mas não entrou no funil: {exc}")
     return {"ok": True}

@@ -4,15 +4,15 @@ O Followize não assina as requisições, então a URL cadastrada no painel dele
 "?token=" com o valor de FOLLOWIZE_WEBHOOK_TOKEN — é a única proteção contra alguém mandar
 dados falsos pra esses endpoints.
 
-Por enquanto só grava o evento bruto em FollowizeLeadEvent (ver app.models) — a agregação em
-FunilDailyMetric (substituindo o modo demo) vem depois que virmos payloads reais chegando e
-confirmarmos os nomes de time/marca de verdade.
+Cada aviso é gravado bruto em FollowizeLeadEvent (ver app.models) e depois aplicado no funil
+por lead (app.funil_leads: Lead + LeadEvento, ligado ao anúncio do Meta).
 """
 
 from fastapi import APIRouter, HTTPException, Request
 from sqlalchemy.orm import Session
 from fastapi import Depends
 
+from app import funil_leads
 from app.config import FOLLOWIZE_WEBHOOK_TOKEN
 from app.database import get_db
 from app.models import FollowizeLeadEvent, FollowizeTeamMap
@@ -51,6 +51,15 @@ def _registrar_evento(db: Session, evento: str, payload: dict, raw_body: str, **
     )
     db.add(registro)
     db.commit()
+
+    # O aviso bruto já está salvo acima; se a leitura pro funil falhar (formato diferente do
+    # esperado), não perde nada — dá pra reprocessar depois a partir de payload_bruto.
+    try:
+        funil_leads.processar_followize(db, evento, payload)
+        db.commit()
+    except Exception as exc:
+        db.rollback()
+        print(f"[followize] aviso {registro.id} salvo, mas não entrou no funil: {exc}")
     return registro
 
 

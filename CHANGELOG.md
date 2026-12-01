@@ -4,6 +4,43 @@ Registro de versões do projeto. Uma versão nova é criada a cada conjunto de a
 
 ---
 
+## 0.60 — 2026-12-01
+
+### Novo: aba Funil de Leads (`app/funil_leads.py`, `routers/funil_leads_router.py`)
+- Funil por safra (leads que entraram no período e até onde chegaram): Lead → Não respondeu → Simulação → Test drive → Venda. Tabelas `leads` e `lead_eventos` (uma linha por etapa, a primeira vez vale, com fonte e data).
+- Quebra por marca › campanha › conjunto › anúncio com investimento, custo por lead e por venda. Seletor Mês fechado (01–fim) × Mês fiscal (26→26, os dois dias inclusos).
+- Clique numa barra ou num número abre a lista de leads; cada lead abre uma ficha com cliente, plataforma (Instagram/Facebook/Google/…), anúncio com miniatura e link pro Gerenciador, respostas do formulário (CPF/RG/CNH mascarados), etiquetas da Letalk e linha do tempo.
+- Pizza de origem por etapa (vendas, test drives, simulações, leads), clicável.
+- "Não respondeu" mostra só o total de eventos "Não Responderam" do pixel do Meta (`/api/funil-leads/pixel`, cache 1h): o Meta não informa lead nem marca, então não tem detalhe nem coluna na tabela.
+- Permissão `verFunil` (visão "funilLeads") no menu.
+
+### Novo: leads dos formulários do Meta (`app/meta_leads.py`)
+- Lê Lead Ads de todas as páginas (26 páginas, 655 formulários) com `META_LEADS_TOKEN` (token de usuário com leads_retrieval; acesso a dados até 28/02/2027 — renovar antes). Só relê formulário cujo `leads_count` mudou (tabela `meta_lead_forms`).
+- Cada lead vem com o ad_id exato (vínculo "certeza"), rede (fb/ig) e respostas; marca pelo anúncio/campanha, senão pela marca predominante da página (≥80%). Deduplica pelo telefone com leads de outras fontes (7 dias).
+- Agendado de hora em hora (07h–23h, minuto 10) e também no "Atualizar dados". Carga inicial: 6.584 leads desde meados de setembro (4.184 em novembro).
+
+### Novo: etiquetas da Letalk por lead (`app/letalk_client.py`)
+- Só leitura (GET) na API interna da Letalk com o cookie de sessão (`LETALK_SESSION_TOKEN`, provisório com a sessão da Karol). Acha o contato pelo telefone e registra SIMULAÇÃO / AGENDAMENTO TEST DRIVE / VENDA na data em que a etiqueta foi aplicada.
+- Rodada às 08h30, 11h30, 14h30, 17h30 e 20h30, até 300 consultas com 1 s de pausa; relê lead novo a cada 6h (≤3 dias), 24h (≤14) e 72h (≤30); lead com venda não é relido. Erro de rede encerra a rodada sem derrubar o agendador.
+- Etiqueta de venda aceita "venda", "vendas" e "venda ganha".
+- Conferência inicial de novembro: 4.114 leads, 176 simulações e 62 test drives.
+
+### Vendas de outubro/novembro pelo relatório do Followize
+- 31 vendas ("Venda finalizada" + "Faturamento") gravadas com fonte `followize_relatorio` (16 em leads já existentes, 15 leads criados pela unidade do Followize). Daqui pra frente a venda vem da etiqueta VENDA da Letalk (decisão do Felipe); o relatório mensal serve pra conferir quanto os vendedores etiquetam (out–nov: 3 de 31).
+
+### Novo: marcas Land Rover Vitória e Denza Campo Grande
+- Land Rover Vitória (conta Raviera JLR - Vitória, analista Felipe) e Denza Campo Grande (analista Renã). A conta da Denza estava com o ID errado (`act_1467622262037858`, sem acesso); corrigida para `act_1356424569467914`, lida com o token pessoal (`CONTAS_TOKEN_PESSOAL`).
+
+### Novo: alerta "Anúncio sem ID"
+- Anúncio com gasto nos últimos 3 dias sem "| ID <id>" no nome (o vínculo do lead do Followize cai pra comparação por nome). No máximo um alerta por marca a cada 7 dias.
+- **Desligado na sincronização** (01/12): os leads do funil vêm dos formulários do Meta, com ad_id exato; o ID no nome não é mais necessário. A função continua em `notificacoes.py` pra religar se o FEFO passar a receber o Followize ou campanhas de WhatsApp.
+
+### Outros
+- `get_ads_daily` traz conjunto e IDs de campanha/conjunto pro cadastro de anúncios (`AnuncioMeta`).
+- FEFO empacotado/atalho do Master: `app/paths.py`, `desktop_app.py` e scripts em `deploy/` (media e banco ao lado do .exe).
+
+---
+
 ## 0.59 — 2026-09-25
 
 ### Correção: fôlego de saldo por CONTA (não por marca)

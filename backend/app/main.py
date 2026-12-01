@@ -1,6 +1,5 @@
 import threading
 from datetime import datetime, timedelta
-from pathlib import Path
 
 from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.cron import CronTrigger
@@ -14,12 +13,13 @@ from sqlalchemy import inspect, text
 from app.database import Base, SessionLocal, engine
 from app.models import Notificacao, SaldoCache, SistemaEstado
 from app.notas_versao import NOTAS_VERSAO
+from app.paths import FROZEN, app_dir
 from app.routers import (
-    admin_router, auth_router, dashboard_router, followize_router, historico_router, letalk_router, notificacoes_router,
+    admin_router, auth_router, dashboard_router, followize_router, funil_leads_router, historico_router, letalk_router, notificacoes_router,
 )
 from app.sync import DIAS_JANELA_SYNC_PADRAO, SyncEmAndamento, _sync_news, sync_all
 
-VERSAO_ATUAL = "0.59"
+VERSAO_ATUAL = "0.60"
 
 Base.metadata.create_all(bind=engine)
 
@@ -73,6 +73,20 @@ def _migrar_colunas_novas():
         with engine.begin() as conn:
             conn.execute(text("ALTER TABLE ad_accounts ADD COLUMN billing_payment_account_id VARCHAR"))
 
+    colunas_leads = {c["name"] for c in inspect(engine).get_columns("leads")}
+    if "letalk_client_ids" not in colunas_leads:
+        with engine.begin() as conn:
+            conn.execute(text("ALTER TABLE leads ADD COLUMN letalk_client_ids VARCHAR"))
+    if "letalk_conferido_em" not in colunas_leads:
+        with engine.begin() as conn:
+            conn.execute(text("ALTER TABLE leads ADD COLUMN letalk_conferido_em DATETIME"))
+    for coluna, tipo in (("meta_lead_id", "VARCHAR"), ("meta_form_id", "VARCHAR"), ("meta_bruto", "TEXT")):
+        if coluna not in colunas_leads:
+            with engine.begin() as conn:
+                conn.execute(text(f"ALTER TABLE leads ADD COLUMN {coluna} {tipo}"))
+    with engine.begin() as conn:
+        conn.execute(text("CREATE UNIQUE INDEX IF NOT EXISTS ix_leads_meta_lead_id ON leads (meta_lead_id)"))
+
 
 def _checar_nova_versao():
     """Compara a versão rodando agora com a última que o sino já avisou. Diferente = alguém
@@ -124,6 +138,7 @@ app.include_router(admin_router.router)
 app.include_router(dashboard_router.router)
 app.include_router(followize_router.router)
 app.include_router(letalk_router.router)
+app.include_router(funil_leads_router.router)
 app.include_router(notificacoes_router.router)
 app.include_router(historico_router.router)
 
@@ -149,6 +164,32 @@ def _rodar_sync_geral_agendado(days: int | None = None):
         # Nunca deixa um erro de sincronização (ex.: limite de taxa da API do Meta)
         # derrubar o servidor inteiro — só registra e segue.
         print(f"[agendador] falha na sincronização geral: {exc}")
+    finally:
+        db.close()
+
+
+def _rodar_etiquetas_letalk_agendado():
+    from app import funil_leads
+
+    db = SessionLocal()
+    try:
+        print(f"[agendador] etiquetas da Letalk — {funil_leads.ler_etiquetas_letalk(db)}")
+    except Exception as exc:
+        db.rollback()
+        print(f"[agendador] falha lendo etiquetas da Letalk: {exc}")
+    finally:
+        db.close()
+
+
+def _rodar_leads_meta_agendado():
+    from app import meta_leads
+
+    db = SessionLocal()
+    try:
+        print(f"[agendador] leads do Meta — {meta_leads.ler_leads_meta(db)}")
+    except Exception as exc:
+        db.rollback()
+        print(f"[agendador] falha lendo leads do Meta: {exc}")
     finally:
         db.close()
 
@@ -179,6 +220,11 @@ def _sync_atrasada_ao_ligar():
 scheduler = BackgroundScheduler()
 scheduler.add_job(_rodar_sync_geral_agendado, CronTrigger(hour=6, minute=0))
 scheduler.add_job(_rodar_sync_news_agendado, CronTrigger(hour=15, minute=0))
+# Etiquetas da Letalk lidas lead a lead (ver funil_leads.ler_etiquetas_letalk): 5 rodadas no
+# horário comercial, cada uma com limite de consultas. Sem LETALK_SESSION_TOKEN não faz nada.
+scheduler.add_job(_rodar_etiquetas_letalk_agendado, CronTrigger(hour="8-20/3", minute=30))
+# Leads dos formulários do Meta de hora em hora, das 7h às 23h (só lê formulário que mudou).
+scheduler.add_job(_rodar_leads_meta_agendado, CronTrigger(hour="7-23", minute=10))
 scheduler.start()
 
 # Roda em thread separada — uma sincronização de 20+ contas pode levar minutos e não pode
@@ -186,11 +232,14 @@ scheduler.start()
 # mudo até a sincronização inteira terminar).
 threading.Thread(target=_sync_atrasada_ao_ligar, daemon=True).start()
 
-MEDIA_DIR = Path(__file__).resolve().parent.parent / "media"
+# Empacotado (.exe), media/ e frontend/ moram do lado do executável; rodando do código,
+# continuam onde sempre estiveram (backend/media e a raiz do repo), sem mudar nada pra quem já
+# usa o projeto do jeito de sempre.
+MEDIA_DIR = (app_dir() / "media") if FROZEN else (app_dir() / "backend" / "media")
 MEDIA_DIR.mkdir(exist_ok=True)
 app.mount("/media", StaticFiles(directory=str(MEDIA_DIR)), name="media")
 
-FRONTEND_DIR = Path(__file__).resolve().parent.parent.parent / "frontend"
+FRONTEND_DIR = app_dir() / "frontend"
 
 if FRONTEND_DIR.exists():
     app.mount("/static", StaticFiles(directory=str(FRONTEND_DIR)), name="static")

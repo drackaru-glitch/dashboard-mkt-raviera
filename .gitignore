@@ -11,3 +11,4 @@ backend/build/
 backend/dist/
 backend/*.spec
 deploy/saida/
+deploy/pacote_logins.local.json

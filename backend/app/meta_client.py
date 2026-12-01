@@ -239,7 +239,9 @@ def get_ads_daily(
             # endpoint) — fica borrado ampliado no popup. image_url traz a imagem original em
             # resolução bem maior, mas só existe pra anúncios de imagem; vídeo cai no thumbnail.
             # .limit(100) na conexão de insights evita paginação pro tamanho de janela que usamos.
-            "fields": f"name,campaign{{name,objective}},creative{{thumbnail_url,image_url}},"
+            # adset{name} e o id da campanha alimentam o cadastro de anúncios (AnuncioMeta),
+            # que liga o lead do Followize ao anúncio pelos nomes.
+            "fields": f"name,adset{{name}},campaign{{name,objective}},creative{{thumbnail_url,image_url}},"
             f"insights.time_range({insights_range}).time_increment(1).limit(100){{actions,spend,date_start}}",
             "limit": 200,
         },
@@ -248,6 +250,7 @@ def get_ads_daily(
     rows = []
     for ad in data.get("data", []):
         campaign = ad.get("campaign") or {}
+        adset = ad.get("adset") or {}
         creative = ad.get("creative") or {}
         thumbnail_url = creative.get("image_url") or creative.get("thumbnail_url")
         eh_conversa = campaign.get("name") in destinos
@@ -257,6 +260,9 @@ def get_ads_daily(
                 {
                     "ad_id": ad.get("id"),
                     "nome_anuncio": ad.get("name"),
+                    "adset_id": adset.get("id"),
+                    "adset_name": adset.get("name"),
+                    "campaign_id": campaign.get("id"),
                     "campaign_name": campaign.get("name", ""),
                     "thumbnail_url": thumbnail_url,
                     "data": dia.get("date_start"),
