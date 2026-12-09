@@ -39,6 +39,13 @@ DIAS = max((date.today() - alvo).days + 2, 2)
 db = SessionLocal()
 
 
+def _insights_da_conta(meta_account_id):
+    # Sem `destinos` o Meta não sabe quais campanhas são de conversa e os leads de WhatsApp
+    # saíam 0 — e eram gravados no banco assim (o mesmo erro de 09/09/2026). Mesma regra do sync.
+    destinos = meta_client.get_campaign_destinos(meta_account_id)
+    return meta_client.get_daily_insights(meta_account_id, DIAS, destinos=destinos)
+
+
 def sincronizar():
     if META_DEMO_MODE:
         print("META_ACCESS_TOKEN nao configurado -- o cockpit esta em modo demo.")
@@ -56,7 +63,7 @@ def sincronizar():
     falhas: list[str] = []
     with ThreadPoolExecutor(max_workers=sync.MAX_FETCH_WORKERS) as ex:
         futures = {
-            ex.submit(meta_client.get_daily_insights, accounts[aid].meta_account_id, DIAS): aid
+            ex.submit(_insights_da_conta, accounts[aid].meta_account_id): aid
             for aid in por_conta
         }
         for fut in as_completed(futures):
@@ -76,10 +83,11 @@ def sincronizar():
             for r in insights:
                 if not sync._brand_matches_campaign(brand, r["campaign_name"]):
                     continue
-                d = por_dia.setdefault(r["data"], {"gasto": 0.0, "leads_formulario": 0, "leads_whatsapp": 0})
+                d = por_dia.setdefault(r["data"], {"gasto": 0.0, "leads_formulario": 0, "leads_whatsapp": 0, "leads_site": 0})
                 d["gasto"] += r["gasto"]
                 d["leads_formulario"] += r["leads_formulario"]
                 d["leads_whatsapp"] += r["leads_whatsapp"]
+                d["leads_site"] += r.get("leads_site", 0)
             for data_str, row in por_dia.items():
                 dia = datetime.strptime(data_str, "%Y-%m-%d").date()
                 sync._upsert_daily_metric(db, brand.id, dia, row, fonte="meta")

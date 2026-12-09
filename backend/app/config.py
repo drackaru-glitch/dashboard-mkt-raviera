@@ -78,9 +78,28 @@ LETALK_SESSION_TOKEN = os.environ.get("LETALK_SESSION_TOKEN", "").strip()
 # BMW/Consórcio. Não expira, mas o acesso aos dados vence a cada ~90 dias (28/02/2027 no token
 # de 30/11/2026): renovar no Explorador da Graph API + Depurador ("Estender token").
 META_LEADS_TOKEN = os.environ.get("META_LEADS_TOKEN", "").strip()
+# API de Conversões (ver app.conversoes_meta): devolve as etapas do funil ao Meta, no conjunto de
+# dados "FEFO – CRM" (criado pelo Felipe em 09/12/2026 na empresa Raviera BMW/Consórcio; o
+# usuário do sistema FEFO Integração tem acesso total). Modo: "desligado" (padrão), "teste" (só
+# aparece na aba Testar eventos, com META_CAPI_TEST_CODE, sem efeito nas campanhas) ou "ligado".
+META_CAPI_DATASET_ID = os.environ.get("META_CAPI_DATASET_ID", "1820284129243316").strip()
+META_CAPI_MODO = os.environ.get("META_CAPI_MODO", "desligado").strip().lower()
+META_CAPI_TEST_CODE = os.environ.get("META_CAPI_TEST_CODE", "").strip()
+# As 4 contas da Jeep são da empresa DDM Stellantis, que não aceitou (nem tem como, do lado do
+# FEFO) o compartilhamento do FEFO – CRM. Por isso as Jeep têm um conjunto próprio, "FEFO – CRM
+# Jeep", criado pelo Felipe em 09/12/2026 na Raviera Jeep/Ram e ligado às 4 contas; o envio usa o
+# token pessoal (META_ACCESS_TOKEN_PESSOAL), o único que enxerga essa empresa.
+META_CAPI_DATASET_JEEP = os.environ.get("META_CAPI_DATASET_JEEP", "1099348709730575").strip()
 LETALK_API_URL = "https://inbox-api.appdot.letalk.com.br"
 LETALK_MAX_CONSULTAS_POR_RODADA = 300
 LETALK_PAUSA_ENTRE_CONSULTAS = 1.0  # segundos
 
 ADMIN_EMAIL = os.environ.get("ADMIN_EMAIL", "admin@raviera.local")
 ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", "troque-esta-senha")
+
+# Agendamentos automáticos (sincronização, leads do Meta, Letalk, backup). "0" desliga TODOS —
+# pra uma cópia do FEFO que só consulta o banco e não pode bater nas APIs em dobro.
+# FEFO_LER_LETALK="0" desliga só a leitura da Letalk (sessão de uma pessoa; não pode rodar em
+# duas máquinas ao mesmo tempo).
+AGENDADOR_LIGADO = os.environ.get("FEFO_AGENDADOR", "1") != "0"
+LER_LETALK_LIGADO = os.environ.get("FEFO_LER_LETALK", "1") != "0"

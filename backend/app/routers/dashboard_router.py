@@ -34,7 +34,7 @@ from app.models import (
 )
 from app.news_client import MARCAS_CHAVE
 from app import concorrentes as concorrentes_svc
-from app import notificacoes, runway
+from app import metas, notificacoes, runway
 from app.sync import SyncEmAndamento, sync_all
 
 if not META_DEMO_MODE:
@@ -147,6 +147,8 @@ def get_dashboard(user: User = Depends(get_current_user), db: Session = Depends(
                     "quantidade": quantidade,
                     "leadsFormulario": m.leads_formulario,
                     "leadsWhatsapp": m.leads_whatsapp,
+                    # leadsFormulario inclui o site (é o "lead" do Meta); leadsSite diz quanto disso.
+                    "leadsSite": m.leads_site or 0,
                     "cpl": (m.gasto / quantidade) if quantidade else 0,
                 }
             )
@@ -353,7 +355,11 @@ def get_dashboard(user: User = Depends(get_current_user), db: Session = Depends(
         "organico": organico,
         "noticias": noticias,
         "mapaCalorMeta": mapa_calor_meta,
-        "meta": {"lastSync": last_sync, "demoMode": META_DEMO_MODE, "tokens": _saude_tokens(db)},
+        "meta": {
+            "lastSync": last_sync, "demoMode": META_DEMO_MODE, "tokens": _saude_tokens(db),
+            # A meta é do grupo inteiro: só faz sentido pra quem enxerga todas as marcas.
+            "metaLeadsMes": metas.meta_leads_mes(db) if len(brands) == db.query(Brand).count() else None,
+        },
     }
 
 

@@ -4,6 +4,267 @@ Registro de versões do projeto. Uma versão nova é criada a cada conjunto de a
 
 ---
 
+## 0.79 — 2026-12-09
+
+### Venda conta no mês em que fechou
+- Pedido do Felipe: o lead fica no mês em que entrou; a venda conta no mês em que FECHOU (`LeadEvento.ocorrido_em`), mesmo de lead de outro mês. Simulação e test drive seguem pela safra.
+- Novo `funil_leads_router.vendas_de_outra_safra()` (vendas fechadas no período de leads que entraram fora dele), usado no Funil (`_montar` agora devolve também `contadas`: as etapas que cada lead soma no período), na Jornada (marcas e atendentes), na Árvore e em Redes Sociais (venda no dia em que fechou).
+- Conferido no banco: Funil, Jornada e Árvore batem (nov 18 vendas, dez 6, fiscal 26/11–26/12 13), também por canal; Redes Sociais = Funil filtrado por Bio Instagram (nov 3, dez 4).
+- Textos das telas que falavam em "safra" atualizados; cartão Vendas de Redes Sociais diz "fechadas no período" (antes "tag de venda na Letalk").
+
+### Vendas de dezembro do Followize (lançamento manual)
+- Lidas da API do painel (`api.followize.com.br/leads?status=sale_performed`, só leitura, sessão do Felipe): 29 "Venda finalizada" em dezembro até 09/12; 6 são de leads do FEFO e foram gravadas com fonte `followize` e a data de `last_interaction_at`. Backup antes: `backend/backups/raviera-antes-vendas-followize-dez.db`.
+- O token do painel vence em 24h; leitura automática depende de chave de API do Followize (pendente).
+
+---
+
+## 0.78 — 2026-12-09
+
+- API de Conversões com dois destinos (`conversoes_meta.destinos()`): "FEFO – CRM" (1820284129243316, token do sistema) pra todas as marcas menos as Jeep, e "FEFO – CRM Jeep" (`META_CAPI_DATASET_JEEP` = 1099348709730575, empresa Raviera Jeep/Ram, `META_ACCESS_TOKEN_PESSOAL`) pras 4 Jeep, cujas contas são da DDM Stellantis e não puderam ser ligadas ao primeiro conjunto.
+- `conversao_meta_envio.modo` do destino Jeep é gravado como `ligado:jeep`; o principal segue `ligado`. Erro num destino não para o outro.
+- Primeiro envio do conjunto Jeep: 118 eventos (115 Lead, 3 Simulacao), sem erro.
+
+---
+
+## 0.77 — 2026-12-09
+
+### API de Conversões (etapas do funil de volta ao Meta)
+- Novo `app/conversoes_meta.py`: manda Lead, Simulacao, Test Drive e Venda (com valor, quando houver) dos leads de formulário (`meta_lead_id`) ao conjunto "FEFO – CRM" (1820284129243316, empresa Raviera BMW/Consórcio), com `action_source=system_generated`, `event_source=crm`, `lead_event_source=FEFO`, `lead_id` e telefone/e-mail em SHA-256. `event_id = fefo-<id do LeadEvento>`.
+- Só etapas com menos de 7 dias (limite do Meta). Lotes de 500; erro num lote para a rodada.
+- Nova tabela `conversao_meta_envio` (uma linha por etapa e modo; teste não conta como enviado de verdade).
+- Chamado pela sincronização. `META_CAPI_MODO` = `desligado` (padrão) | `teste` (precisa de `META_CAPI_TEST_CODE`) | `ligado`.
+- Teste em 09/12 com o código do Gerenciador de Eventos: 36 eventos (14 simulações, 2 test drives, 20 leads) aceitos pelo Meta.
+
+---
+
+## 0.76 — 2026-12-09
+
+- Coleta de comentários do Instagram (`_sync_social`) desligada em `sync_all`, a pedido do Felipe: a tela saiu na 0.75. A função continua no código; `comentarios_novos` fica 0 no resumo da sincronização.
+- Link da Letalk 474 ("Bio Instagram Raviera Motors Campo Grande") confirmado como BMW Auto Campo Grande (já estava assim no banco e em `MARCA_DO_LINK`).
+
+---
+
+## 0.75 — 2026-12-08
+
+### Aba Redes Sociais refeita (esquema "Desempenho de Campanha e Funil")
+- Substitui a aba de comentários. Cartões: investimento (conjuntos de "Visitas ao perfil"), visitas ao perfil, leads da bio do Instagram (Letalk), CPL, simulação, test drive, vendas, custo por venda; seguidores novos, que deixaram de seguir, líquidos, custo por seguidor e total. Funil só pra quem tem `ver_funil`.
+- Gráficos: seguidores totais (3 ou 6 meses, reconstruído do total de hoje pelo saldo diário), novos × perdas por dia, e painéis empilhados de investimento, seguidores líquidos e custo por seguidor (sem eixo duplo). Tabela por marca.
+- Novo `GET /api/redes-sociais/desempenho` (`routers/redes_router.py`).
+- Novas tabelas `instagram_insight_diario` (novos, perdas, visitas por conta/dia; `follows_and_unfollows` com breakdown `follow_type` e `profile_views`, `metric_type=total_value`, uma consulta por dia) e `conjuntos_meta` (otimização/destino de cada conjunto; visita ao perfil = `PROFILE_VISIT` ou destino `INSTAGRAM_PROFILE`).
+- Coleta em `app/redes_desempenho.py`, chamada pela sincronização: conjuntos a cada 12h; insights até 6 dias novos por conta por rodada, últimos 3 dias relidos a cada 6h. Histórico inicial de 180 dias carregado à parte.
+- Lucro bruto/líquido fica pra depois (não há margem no FEFO).
+
+---
+
+## 0.74 — 2026-12-08
+
+### Leitura de etiquetas da Letalk: mais novos primeiro
+- `ler_etiquetas_letalk`: na fila da rodada, os leads nunca lidos vêm dos mais novos pros mais antigos (antes era o contrário, e um acúmulo de leads antigos atrasou a leitura de dezembro). Releituras continuam pela leitura mais antiga.
+- Atendentes preenchidos desde 01/11 pelas mensagens das conversas (2.847 de 6.248 leads; todas as simulações e test drives).
+
+---
+
+## 0.73 — 2026-12-07
+
+### Árvore de Leads no estilo do painel
+- Cartões de resumo do período (Leads, Simulação, Test drive, Venda, Custo por lead) com `neon-top`, ícone na cor de acento e barra de conversão.
+- Quadrados da árvore no mesmo formato dos cards (`neon-top`, ícone, rótulo do nível em caixa alta); cor por nível e, em origem/canal, pela rede (Instagram, Facebook, WhatsApp, Google). Conversão em barrinhas nas cores de etapa da Jornada (`COR_ETAPA_JORNADA`), cheias em 40%.
+- Ligações curvas em SVG (largura medida com ResizeObserver), caminho escolhido na cor do quadrado de cima com brilho no tema escuro; etiqueta de quantidade e %.
+- Trilha clicável (Todos os leads › marca › ...) pra voltar a qualquer nível; cartão final do atendente com barras por etapa e valor vendido.
+ — 2026-12-07
+
+### Árvore de Leads (aba nova)
+- Novo `app/routers/arvore_router.py`: `GET /api/arvore-leads?inicio&fim&canal` devolve a árvore Leads → Marca → Origem (`plataforma(origem)`) → Por onde entrou (canal) → Atendente (`letalk_atendente`, ou "Sem atendente identificado"), com lead/simulação/test drive/venda e valor das vendas em cada nó. Mesma safra e mesmas permissões do funil.
+- Verba só por marca (AdDailyMetric não separa Instagram/Facebook): `gasto` e `leadsComVerba` no total e em cada marca; CPL só conta Formulário e WhatsApp de anúncio.
+- Tela: um caminho aberto por vez; linhas com quantidade e % do quadrado de cima; quadrados com taxa de simulação, test drive e venda; mais de 8 quadrados numa linha vira "Outros (n)" com lista; cartão final do atendente. Filtros de período, marca e canal iguais aos do funil.
+
+### Aba Informações Gerais removida
+- Só mostrava as Notícias do Setor, que seguem na aba Meta Ads. Saíram o componente `FunilVendasDashboard`, a aba e a pergunta do assistente; o rótulo da permissão `ver_funil` virou "Funil".
+
+
+### Botão de Nota Fiscal na tabela de saldo
+- A setinha ao lado do nome da marca virou o botão "Nota fiscal", na frente do saldo atual. Abre a tela de notas fiscais da conta no Gerenciador de Negócios (a API pública não entrega o documento das contas pré-pagas, então o download continua lá).
+- IDs de cobrança preenchidos para as contas que faltavam.
+- Link "Bio Instagram Raviera Motors Campo Grande" (474) ligado à BMW Auto Campo Grande.
+
+### Atendente da Letalk pelas mensagens
+- A Letalk esvazia o campo `attendance` da conversa quando o atendimento é finalizado, então só ~3% dos leads tinham atendente. Agora, sem atendimento aberto, o FEFO lê as mensagens da conversa mais recente do contato (`letalk_client.mensagens`, só GET) e pega o atendente humano mais recente pela assinatura ("*Nome:*") ou pelo aviso "Atendente *Nome*". O bot não assina e fica de fora.
+- Só valem mensagens a partir da entrada do lead (1 dia de folga): cliente que voltou não herda o atendente do atendimento antigo.
+- Vale para a rodada da Letalk e para `preencher_atendentes`. Custa 1 consulta a mais por lead sem atendente.
+
+---
+
+## 0.71 — 2026-12-04
+
+### Leads dos links rastreáveis da Letalk no funil e na Jornada
+- Novo `app/letalk_links.py` (só GET na Letalk): lê `/trackable-links` e `/trackable-links/<id>/interactions`. Vira lead quem **mandou mensagem** pelo link (interação com `clientId`); quem só clicou não conta. Data do lead = `sentMessageAt`; telefone e nome vêm de `/clients/<id>`.
+- Mesmo contato ou mesmo telefone na mesma marca em até 30 dias = o mesmo lead (só liga a conversa e relê as etiquetas); depois disso, lead novo. Formulário do Followize/Meta que chega depois continua adotando o lead (janela de 7 dias já existente) e, se o formulário for anterior, o canal volta a "Formulário".
+- Novos campos `Lead.canal` (vazio = formulário; `whatsapp_anuncio`, `bio_instagram`, `outros`), `Lead.letalk_link_id`, `Lead.letalk_link_titulo` e tabela `letalk_links` (marca de cada link e até onde já foi lido). Marca por link em `MARCA_DO_LINK` (conferida com o Felipe; "Bio Instagram Raviera Motors Campo Grande" = BMW Auto Campo Grande). Cada rodada relê 2 dias pra trás (a mensagem pode vir depois do clique).
+- A rodada da Letalk (8h30–20h30, de 3 em 3 h) importa as entradas novas antes de ler as etiquetas (até 150 consultas). A leitura de etiquetas aceita lead sem telefone que já tem contato da Letalk.
+- Funil (`/api/funil-leads`, `/leads`, `/exportar`) e Jornada (`/api/jornada`) aceitam `?canal=`; devolvem a contagem por canal. Gasto do Meta só entra em Todos, Formulário e WhatsApp de anúncio (Bio e Outros não têm verba). Leads de link agrupam numa linha por link no funil. Planilha ganhou a coluna Canal; ficha da Jornada mostra canal e link.
+- Tela: botões de canal (Todos / Formulário / WhatsApp de anúncio / Bio Instagram / Outros, com a contagem) no topo do Funil de Leads e da Jornada do Cliente.
+- Histórico desde 01/11/2026 preenchido uma vez pelo script de importação (com OK do Felipe).
+
+---
+
+## 0.70 — 2026-12-03
+
+### Nova aba "Jornada do Cliente" (ao lado de Informações Gerais)
+- `app/routers/jornada_router.py` (admin ou `ver_funil`; só marcas que a pessoa enxerga):
+  - `GET /api/jornada?inicio&fim` — mesma safra do Funil de Leads. Por marca e total: leads/simulações/test drives/vendas, gasto do Meta, valor vendido e a **mediana** de dias de cada passagem (lead→simulação, lead→test drive, simulação→test drive, test drive→venda, lead→venda). Leads com etapa anterior à entrada ficam fora das medianas.
+  - **Gaps** (com a lista de clientes): sem conversa na Letalk após 3 dias (só leads já conferidos), telefone faltando/incompleto, simulação sem test drive após 7 dias, test drive sem venda após 15 dias, venda fora da Letalk (sem tag VENDA), venda sem valor, lead repetido (mesmo telefone e marca no período), etapa antes da entrada. Prazos em constantes no topo do arquivo.
+  - `GET /api/jornada/buscar?q=` — nome ou telefone, qualquer data (até 30).
+  - `GET /api/jornada/lead/{id}` — linha do tempo com dias entre etapas, dias parado, custo do lead (gasto do anúncio no mês de entrada ÷ leads do anúncio no mês), valor da venda, origem/campanha/conjunto/anúncio, unidade, conversa na Letalk e outras entradas do mesmo telefone.
+- Tela em forma de caminho: 4 estações (quantidade, % dos leads, custo de cada etapa, investimento/valor vendido/ciclo) ligadas por trechos com o tempo típico e os gaps daquele trecho embaixo (sem conversa e telefone entre Lead e Simulação, simulação parada, test drive parado). "De cada 100 leads: X simulam…". Cards "Quem atendeu" (ranking por atendente com leads, simulações, test drives, vendas e conversão) e "Problemas de registro" (venda fora da Letalk, sem valor, repetido, etapa antes da entrada). "Comparar marcas" recolhível. Listas de gap em janela; busca com resultados na hora.
+- Ficha do cliente: situação em uma frase ("Está em Test drive há 15 dias" / "Comprou X dias depois…"), caminho vertical com as 4 etapas (as não alcançadas tracejadas), tempo entre etapas, quem atendeu, custo do lead, valor da venda e retorno, origem, anúncio.
+- **Quem atendeu (Letalk):** o contato tem `account_manager_user_id`, mas vem vazio. O atendente está na **conversa**: `GET /inbox/channel/chats-with-messages?instanceId=9167&text=<clientId>` → `attendance.userName/userId/createdAt`. `letalk_client.conversas()`; novos campos `Lead.letalk_atendente`, `letalk_atendente_id`, `letalk_atendimento_em` (migração automática). A rodada da Letalk lê a conversa (+1 GET por contato) enquanto o lead não tem atendente; leads com venda entram na fila só pra isso. `funil_leads.preencher_atendentes(db, limite)` preenche os antigos (rodar só com OK — usa a sessão da Letalk). Testado em 25 leads da base de teste: 12 com atendente (o resto só bot).
+
+---
+
+## 0.69 — 2026-12-03
+
+### Exportar do Funil de Leads
+- **Excel:** `GET /api/funil-leads/exportar?inicio&fim[&marca]` devolve um .xlsx com os leads da mesma safra da tela (data de entrada no período, marcas que a pessoa enxerga), um por linha: entrou em, nome, telefone, e-mail, marca, unidade, plataforma, origem, campanha, conjunto, anúncio, ligação com o anúncio, etapa mais alta, datas de simulação/test drive/venda e valor da venda. Datas em horário de Cuiabá como data de verdade no Excel; cabeçalho congelado e filtro nas colunas. Só para admin ou quem tem permissão de ver o funil (403 para os demais), porque tem dado pessoal.
+- `app/xlsx_simples.py`: gerador de .xlsx sem biblioteca externa (zip de XMLs), pra não exigir reinstalar o ambiente do Master nem da cópia do Renã.
+- **PDF:** botão que troca a tela para o tema claro, põe o nome do arquivo no título da página ("Funil de Leads - <marca> - <período>") e abre a impressão do navegador ("Salvar como PDF"); ao fechar, volta o tema. CSS `@media print`: A4 deitado, sem cabeçalho/abas/filtro/assistente, cabeçalho de impressão com marca, período, tipo de mês e data de geração, cards sem quebra no meio.
+- `BarraPeriodoMarca` ganhou `acoes` e `className`; ícone `IconDownload`.
+
+---
+
+## 0.68 — 2026-12-03
+
+### Tabela "Saldo das Contas de Anúncios (Meta Ads)"
+- Colunas sem espaçamento horizontal (valores encostavam: "R$ 19,33R$ 491") e números alinhados à esquerda. Agora `px-3` em todas as células, colunas numéricas (investimento, leads, CPL, saldo, orçamentos, fôlego) alinhadas à direita no cabeçalho, nas linhas e no total; Status e Seleção centralizados; marca sem quebra de linha.
+- `SortableTh` ganhou `align`, `className` e `title` (opcionais; outras tabelas não mudam).
+- Fôlego em pt-BR ("16,9 dias" em vez de "16.9d"); ícones de conta compartilhada e de orçamento subutilizado passaram para a esquerda do número, pra não desalinhar a coluna.
+- Títulos mais curtos: "Orç. plan./dia" e "Orç. real/dia" (explicação completa no título do mouse e no texto do quadro), "Fôlego", "Saldo atual".
+
+---
+
+## 0.67 — 2026-12-03
+
+### Desempenho por Marca
+- Barras sem o trilho cinza de fundo: com ele a barra parecia progresso até um limite (não há meta por marca). Agora só comparam as marcas entre si (a maior ocupa o espaço todo), com o número colado na ponta.
+- Nova coluna CPL (investimento ÷ leads, com centavos) no fim de cada linha; "—" para marca sem lead.
+
+---
+
+## 0.66 — 2026-12-03
+
+### Meta mensal de leads
+- Meta única do grupo (hoje 4.500/mês), contando o total do Meta (formulário + site + WhatsApp = "Leads Gerados" com todas as marcas). Não há meta por marca nem de vendas.
+- Backend: coluna `sistema_estado.meta_leads_mes` (nula = padrão 4.500, migração automática), `app/metas.py`, `GET/PUT /admin/meta-leads` (só admin). `/api/dashboard` devolve `meta.metaLeadsMes` só para quem enxerga todas as marcas.
+- Configurações ganhou a aba "Metas" para editar o número; salvar recarrega o painel.
+- Card "Meta de leads de <mês>" no topo do Meta Ads (com "Todas as Marcas"): realizado / meta / falta, barra de progresso âmbar com traço de onde deveria estar, projeção pelo ritmo dos dias fechados (o dia de hoje entra no realizado mas não no ritmo) e quantos leads/dia faltam. Com "Mês Anterior" mostra o mês fechado (batida ou quanto faltou), avaliado com a meta atual.
+
+---
+
+## 0.65 — 2026-12-03
+
+### Gráficos
+- "Investimento Diário vs. Leads Gerados" virou dois painéis alinhados no mesmo eixo de dias (investimento em área azul em cima, leads em barras âmbar embaixo) — sem as duas escalas no mesmo gráfico. Linha-guia + caixa com investimento, leads e CPL do dia ao passar o mouse ou o dedo (pointer events, funciona no celular).
+- "Desempenho por Marca" virou barras horizontais com o valor escrito no fim: coluna Leads (âmbar) e coluna Investimento (azul), cada uma com sua régua; no celular o nome da marca vai numa linha própria.
+- Saíram `PAD`, `CHART_H`, `scaleFn`, `Tooltip` e `ChartLegend` (sem uso).
+
+### Carregamento e erro
+- `EsqueletoPainel` (blocos cinza no formato dos cards) enquanto carrega, em Meta, Google, Informações Gerais, Funil de Leads, Redes Sociais e Concorrência — antes aparecia "R$ 0 / 0 leads" ou "Carregando…".
+- `ErroCarga` com "Tentar de novo" quando a primeira carga falha (antes tela vazia/zerada).
+
+### Sino
+- Clicar num aviso abre a aba certa já filtrada na marca (`destinoNotificacao`): Google sem saldo → Google Ads; Letalk parada → Funil de Leads; demais avisos de marca → Meta Ads. Nova versão, token e falha de sincronização só informam.
+
+### Ajustes finos
+- CPL com centavos (`fmtCpl`: R$ 10,40) no KPI, tabela de saldo, criativos, funil (Custo por lead) e tooltips. Investimento e saldo seguem sem centavos.
+- Tabela de saldo: "Runway" → "Fôlego (dias)", "Orç. Planejado" → "Orç. planejado/dia", "Orç. Real (Meta)" → "Orç. real/dia (Meta)"; FAQ do assistente atualizado.
+- Status do Meta em português (Ativo, Pausado, Em revisão…), com o código original no título.
+- Selo "fixo: últimos 30 dias" nos quadros que não seguem o período do filtro (palavras-chave e mapa do Google, mapa por estado do Meta). Emoji 🗺️ dos títulos trocado por ícone.
+
+---
+
+## 0.64 — 2026-12-03
+
+### Navegação em abas
+- O menu suspenso "Meta Ads" virou uma barra de abas visível embaixo do cabeçalho (Meta Ads · Google Ads · Funil de Leads · Informações Gerais · Redes Sociais · Concorrência), respeitando `permissoes.verFunil` e `SOMENTE_META`. No celular a barra rola na horizontal.
+
+### Filtro único de marca e período
+- Marca, período, comparativo e datas personalizadas moram no `RavieraDashboard` e chegam às abas pelo `FiltroGlobalContext` — trocar de aba não zera mais a escolha. Meta, Google, Informações Gerais e Funil de Leads usam o mesmo componente `BarraPeriodoMarca`; Redes Sociais usa a marca global.
+- Marca escolhida que não existe na aba atual continua selecionada, marcada "(sem dados nesta aba)".
+- Funil de Leads não tem "Comparativo" (os cards já comparam com o mês anterior): nele vira Mês Atual.
+- Aba + filtro ficam no endereço (`#aba=funilLeads&marca=Ram%20Acre&p=mesAnterior`, `cmp`, `de`, `ate`), gravados com `history.replaceState`; F5 mantém a tela e o link pode ser compartilhado. Colar outro link na mesma aba aplica na hora (`hashchange`).
+
+### Cores com significado fixo
+- `COR_INVESTIMENTO` (azul) e `COR_LEADS` (âmbar) em todos os gráficos: o ranking de marcas estava invertido (barras azuis = leads); agora barras âmbar = leads, linha azul = investimento. Card Leads Gerados e barras do funil de conversão em âmbar; etapa Test drive passou a ciano.
+- Plataformas (Facebook, Instagram, Google, WhatsApp, Site) usam a mesma cor da pizza de origem também nos selos da ficha do lead (bolinha colorida + texto neutro).
+- Vermelho só com alerta real: "Contas em Alerta de Saldo" fica cinza com 0; "Saldo Total" do Google fica cinza sem dado (vermelho só com conta sem saldo); "Sem Resposta" das Redes cinza com 0. Mapa de cidades do Google passou de vermelho para escala azul.
+
+---
+
+## 0.63 — 2026-12-02
+
+### Origem dos leads (Meta Ads)
+- O "lead" do Meta soma formulário + cadastro no site (pixel `offsite_conversion.fb_pixel_lead`); o Funil de Leads só tem formulário (nov/2026: 1.102 leads de site, Seminovos 375, BYD CG 149; Acrediesel só site).
+- Nova coluna `daily_metrics.leads_site` (parte de `leads_formulario` que veio do site — o total não muda). Sync, `manha.py` e API (`leadsSite`) carregam o campo; histórico desde 24/06 recarregado.
+- Tela: "Formulário · Site · WhatsApp" embaixo de Leads Gerados e no título (mouse) do número de leads de cada marca na tabela de saldo.
+
+### Funil de Leads
+- Cards de cima (investimento, custo por lead, custo por venda, valor das vendas) mostram a variação contra o mesmo período do mês anterior, com seta e cor (verde = melhorou, vermelho = piorou; investimento fica neutro). Antes de 01/11/2026 o funil não tem base completa: aparece "sem dados do mês anterior".
+
+### Filtros de campanha
+- `campaign_filter` aceita alternativas com ";" ("A;B" = contém A ou B; "!A;B" = nenhum dos dois). Regra única em `meta_client._campaign_matches_filter` (sync usa a mesma).
+- Ram Acre = "ACRE;RIO BRANCO", Ram Rondônia = "!ACRE;RIO BRANCO": "RAM | RIO BRANCO" não batia com nenhum filtro (leads iam pra Ram Rondônia pela página) e "RAM | PORTO VELHO/VILHENA" não batia com "RAM | RO" (Ram Rondônia zerada no Meta Ads). 135 leads reatribuídos à Ram Acre.
+- Novembro recarregado para Ram, Denza e Land Rover Vitória (marcas cadastradas em 30/11 só tinham a janela de 7 dias).
+
+---
+
+## 0.62 — 2026-12-02
+
+Etapa 1 da varredura de 02/12 (ver `Varredura FEFO 2026-12-02.md`).
+
+### Números
+- Período **Customizado** perdia o último dia (data do campo lida como meia-noite UTC = 20h do dia anterior em Cuiabá). Agora lida como data local; início > fim é invertido.
+- **CPL sem lead** = "—" (antes R$ 0 e "−100%" em verde): KPI, tabela de saldo (vai pro fim ao ordenar), top criativos e CPA do Google.
+- **Gráfico de evolução**: dia sem registro (conta sem saldo) entra como zero até o último dia sincronizado — antes a linha pulava o dia e a queda não aparecia.
+- **Meta Ads lê todas as páginas** (`meta_client._get` segue `paging.next`, trava de 50 páginas). Hyundai Rio Branco tem 1.159 anúncios e só os 200 primeiros eram lidos. Também: nova tentativa em queda de rede/timeout (antes derrubava a conta inteira) e espera maior (20s/40s) nos erros de limite de chamadas.
+- `_upsert_daily_metric` não sobrescreve mais linha `fonte="manual"`.
+- `manha.py` passava sem `destinos` e gravava leads de WhatsApp = 0.
+
+### Funil de Leads / Letalk
+- Etiqueta da Letalk posta **antes** da entrada do lead (com 1 dia de folga) não vira etapa — a etiqueta é do contato, não do lead (em 02/12: 33 simulações e 17 test drives assim).
+- Duas etiquetas da mesma etapa no mesmo lead derrubavam a rodada (chave única) e o lead voltava ao topo da fila pra sempre. Agora uma etapa por lead e erro de banco por lead não para a rodada.
+- Sessão da Letalk vencida que volta como redirecionamento ou página HTML = "sem acesso" (aviso na hora), não "erro de rede" (aviso só depois de 18h).
+
+### Agendador e operação
+- `misfire_grace_time` 6h + `coalesce`: PC dormindo na hora marcada roda ao acordar em vez de pular.
+- Vigia a cada 30 min: sincroniza se o último dado tem mais de 20h (no máximo uma tentativa a cada 2h).
+- Trava da sincronização não é mais "roubada" depois de 15 min (rodavam duas ou três juntas).
+- **Backup diário** (`app/backup.py`): cópia online do SQLite em `backups/` ao lado do banco (ou `FEFO_BACKUP_DIR`), guarda 14 dias.
+- `FEFO_AGENDADOR=0` desliga todos os agendamentos; `FEFO_LER_LETALK=0` desliga só a Letalk — pra cópias que não podem bater nas APIs em dobro.
+
+### Tela
+- Login vencido (401) volta pra tela de entrada com "Sua sessão expirou"; erro do servidor no login não aparece mais como "senha incorreta".
+- Informações Gerais: saíram o funil (propostas/vendas) e o SAC de demonstração; aponta pro Funil de Leads.
+- Arrastar quadros: agora move uma posição pra baixo e até o fim; arrastar texto selecionado não grava lixo na ordem.
+- Classe quebrada `-tranneutral-y-1/2` (seta do seletor de marca).
+
+---
+
+## 0.61 — 2026-12-02
+
+### Funil de Leads
+- Visual minimalista (aprovado pelo Felipe): 4 colunas com número grande, barra fina da % dos leads (escala linear) e conversão da etapa anterior; uma cor. Substitui a forma em degradê.
+- Cartões de cima só com valores em R$ (investimento, custo por lead, custo por venda, valor das vendas) — as quantidades ficam no funil.
+- "Não respondeu" removido do funil e do sistema (etapa, etiqueta e o endpoint `/api/funil-leads/pixel`). Só quem respondeu interessa.
+- Aviso de anúncios sem "| ID" removido da aba (alerta já estava desligado); texto da pizza de origem corrigido.
+
+### Novo: alerta "Leitura da Letalk parada"
+- `notificacoes.gerar_alerta_letalk`, chamado pela rodada agendada: sessão recusada/vazia avisa na hora; erro de rede só depois de 18h sem rodada OK (a pausa da noite já dá 12h). Um por dia.
+
+### Vendas
+- Status "Faturamento" do Followize não é venda (só "Venda finalizada"): removidas 8 vendas e 3 leads criados só por elas.
+- Venda do relatório só é ligada pelo telefone a um lead do formulário do Meta quando a Origem no Followize é "lead ads" (venda Nissan via Google do Alex Souza estava num formulário da Seminovos).
+
+---
+
 ## 0.60 — 2026-12-01
 
 ### Novo: aba Funil de Leads (`app/funil_leads.py`, `routers/funil_leads_router.py`)

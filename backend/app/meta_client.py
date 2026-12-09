@@ -58,6 +58,15 @@ def get_campaign_destinos(meta_account_id: str) -> dict[str, str]:
     return destinos
 
 
+def get_conjuntos_objetivo(meta_account_id: str) -> list[dict]:
+    """Todos os conjuntos da conta com otimização e destino (aba Redes Sociais: separa o gasto
+    de "Visitas ao perfil"). Chamada leve, só campos escalares."""
+    data = _get(f"{meta_account_id}/adsets", {"fields": "id,optimization_goal,destination_type", "limit": 500},
+                meta_account_id)
+    return [{"adset_id": a["id"], "otimizacao": a.get("optimization_goal"), "destino": a.get("destination_type")}
+            for a in data.get("data", []) if a.get("id")]
+
+
 def get_campaign_orcamentos(meta_account_id: str) -> dict[str, float]:
     """Nome da campanha -> orçamento diário REAL configurado agora no Meta (em R$), só de
     conjuntos ativos. Não confundir com `diario_esperado_meta` do banco (Brand): aquele é
@@ -118,6 +127,16 @@ def _contar_leads(actions: list[dict] | None, eh_campanha_de_conversa: bool) -> 
     return leads_formulario, leads_whatsapp
 
 
+# Cadastro feito no SITE do anunciante (pixel). Já vem somado dentro do "lead" — serve só pra
+# separar a origem na tela (formulário x site x WhatsApp). Conferido em nov/2026: em todas as
+# contas, lead = formulário do Meta + este.
+SITE_LEAD_ACTION_TYPE = "offsite_conversion.fb_pixel_lead"
+
+
+def _contar_leads_site(actions: list[dict] | None) -> int:
+    return sum(int(float(a.get("value", 0) or 0)) for a in (actions or []) if a.get("action_type") == SITE_LEAD_ACTION_TYPE)
+
+
 def _token_para_conta(meta_account_id: str) -> str:
     if meta_account_id in CONTAS_TOKEN_PESSOAL and META_ACCESS_TOKEN_PESSOAL:
         return META_ACCESS_TOKEN_PESSOAL
@@ -129,13 +148,25 @@ def _token_para_conta(meta_account_id: str) -> str:
 # mais desde que a sincronização voltou a buscar várias contas ao mesmo tempo, e somem sozinhos
 # ao repetir — as contas maiores (mais de mil anúncios/dia) são as que mais esbarram neles.
 CODIGOS_TENTAR_DE_NOVO = {1, 2, 4, 17, 32, 613}
+# Limite de chamadas (4/17/32/613) não some em 2 segundos — o Meta pede minutos. Esses esperam mais.
+CODIGOS_LIMITE_DE_CHAMADAS = {4, 17, 32, 613}
 TENTATIVAS = 3
+# Trava de segurança da paginação: 50 páginas x 500 linhas já é muito mais do que qualquer conta
+# do grupo tem; se passar disso tem algo errado (laço) e é melhor parar.
+MAX_PAGINAS = 50
 
 
-def _get(path: str, params: dict, meta_account_id: str) -> dict:
-    params = {**params, "access_token": _token_para_conta(meta_account_id)}
+def _get_url(url: str, params: dict | None, rotulo: str) -> dict:
+    """Um GET com novas tentativas: erro momentâneo do Meta e queda de rede/timeout (antes um
+    timeout derrubava a conta inteira da sincronização)."""
     for tentativa in range(1, TENTATIVAS + 1):
-        resp = httpx.get(f"{BASE_URL}/{path}", params=params, timeout=30)
+        try:
+            resp = httpx.get(url, params=params, timeout=60)
+        except httpx.TransportError as exc:
+            if tentativa == TENTATIVAS:
+                raise RuntimeError(f"Meta API sem resposta em {rotulo}: {type(exc).__name__}") from exc
+            time.sleep(5 * tentativa)
+            continue
         if resp.is_success:
             return resp.json()
         try:
@@ -143,8 +174,34 @@ def _get(path: str, params: dict, meta_account_id: str) -> dict:
         except ValueError:
             codigo = None
         if codigo not in CODIGOS_TENTAR_DE_NOVO or tentativa == TENTATIVAS:
-            raise RuntimeError(f"Meta API error {resp.status_code} em {path}: {resp.text[:300]}")
-        time.sleep(2 * tentativa)  # espera crescente: 2s, depois 4s
+            raise RuntimeError(f"Meta API error {resp.status_code} em {rotulo}: {resp.text[:300]}")
+        if codigo in CODIGOS_LIMITE_DE_CHAMADAS:
+            time.sleep(20 * tentativa)  # 20s, depois 40s
+        else:
+            time.sleep(2 * tentativa)  # 2s, depois 4s
+
+
+def _get(path: str, params: dict, meta_account_id: str) -> dict:
+    """GET na Graph API seguindo TODAS as páginas: o Meta corta a lista em `limit` itens e manda
+    o resto em `paging.next`. Antes só a primeira página era lida — conta grande perdia gasto,
+    leads e anúncios em silêncio (e a sincronização apagava do banco o anúncio que ficou de fora).
+    Devolve o JSON da primeira página com `data` contendo os itens de todas."""
+    params = {**params, "access_token": _token_para_conta(meta_account_id)}
+    primeira = _get_url(f"{BASE_URL}/{path}", params, path)
+    if not isinstance(primeira.get("data"), list):
+        return primeira
+    proxima = (primeira.get("paging") or {}).get("next")
+    paginas = 1
+    while proxima and paginas < MAX_PAGINAS:
+        # O link de `next` já traz todos os parâmetros (inclusive o token).
+        pagina = _get_url(proxima, None, path)
+        primeira["data"].extend(pagina.get("data") or [])
+        proxima = (pagina.get("paging") or {}).get("next")
+        paginas += 1
+    if proxima:
+        print(f"[meta] {path}: parou em {MAX_PAGINAS} páginas — resultado pode estar incompleto")
+    primeira.pop("paging", None)
+    return primeira
 
 
 def _parse_valor_brl(texto: str) -> float | None:
@@ -219,6 +276,7 @@ def get_daily_insights(meta_account_id: str, days: int = 30, destinos: dict[str,
                 "gasto": float(entry.get("spend", 0) or 0),
                 "leads_formulario": leads_formulario,
                 "leads_whatsapp": leads_whatsapp,
+                "leads_site": min(_contar_leads_site(entry.get("actions")), leads_formulario),
             }
         )
     return rows
@@ -494,9 +552,15 @@ def _campaign_matches_filter(campaign_filter: str | None, campaign_name: str) ->
     convenção de nome das campanhas mudou (ver incidente de 15/09/2026)."""
     if not campaign_filter:
         return True
+    nome = campaign_name.lower()
+    # Várias alternativas separadas por ";" (desde 02/12/2026): a mesma marca às vezes aparece
+    # com nomes diferentes nas campanhas — Ram Acre é "RAM | ACRE" e "RAM | RIO BRANCO".
+    # "A;B" = contém A ou B. "!A;B" = não contém nem A nem B.
     if campaign_filter.startswith("!"):
-        return campaign_filter[1:].lower() not in campaign_name.lower()
-    return campaign_filter.lower() in campaign_name.lower()
+        trechos = [t.strip().lower() for t in campaign_filter[1:].split(";") if t.strip()]
+        return not any(t in nome for t in trechos)
+    trechos = [t.strip().lower() for t in campaign_filter.split(";") if t.strip()]
+    return any(t in nome for t in trechos)
 
 
 def get_active_campaign_names(meta_account_id: str, campaign_filter: str | None = None) -> list[dict]:

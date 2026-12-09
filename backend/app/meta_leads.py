@@ -140,6 +140,7 @@ def gravar_lead_meta(db: Session, bruto: dict, form: MetaLeadForm | None = None)
         db.add(lead)
     elif criado < lead.criado_em:
         lead.criado_em = criado  # a entrada de verdade é quando o cliente preencheu o formulário
+        lead.canal = None  # entrou pelo formulário, antes do link da Letalk
         etapa = db.query(LeadEvento).filter(LeadEvento.lead_id == lead.id, LeadEvento.etapa == "lead").first() if lead.id else None
         if etapa:
             etapa.ocorrido_em = criado

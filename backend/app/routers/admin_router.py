@@ -4,6 +4,7 @@ from sqlalchemy.orm import Session
 from app.auth import hash_password, require_admin
 from app.database import get_db
 from app import concorrentes as concorrentes_svc
+from app import metas
 from app.models import AdAccount, Brand, Concorrente, GoogleAdsAccount, InstagramAccount, User, UserBrand
 from app.schemas import (
     AdAccountIn,
@@ -329,6 +330,22 @@ def delete_concorrente(concorrente_id: int, db: Session = Depends(get_db)):
 def analisar_texto(payload: ConcorrenteTextoIn, db: Session = Depends(get_db)):
     """Prévia: mostra quais anunciantes vieram no texto colado, sem gravar nada."""
     return concorrentes_svc.analisar(db, payload.texto)
+
+
+@router.get("/meta-leads")
+def get_meta_leads(db: Session = Depends(get_db)):
+    return {"metaLeadsMes": metas.meta_leads_mes(db)}
+
+
+@router.put("/meta-leads")
+def put_meta_leads(payload: dict, db: Session = Depends(get_db)):
+    try:
+        valor = int(payload.get("metaLeadsMes"))
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=422, detail="Informe a meta como um número inteiro de leads.")
+    if valor < 1 or valor > 1_000_000:
+        raise HTTPException(status_code=422, detail="A meta precisa ser entre 1 e 1.000.000 leads.")
+    return {"metaLeadsMes": metas.definir_meta_leads_mes(db, valor)}
 
 
 @router.post("/concorrentes/importar")

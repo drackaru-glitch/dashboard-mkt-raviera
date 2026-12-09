@@ -12,3 +12,7 @@ backend/dist/
 backend/*.spec
 deploy/saida/
 deploy/pacote_logins.local.json
+
+# Backups diários do banco (app/backup.py)
+backend/backups/
+backups/

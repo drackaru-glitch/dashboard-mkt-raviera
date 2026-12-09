@@ -10,16 +10,18 @@ from fastapi.responses import FileResponse
 
 from sqlalchemy import inspect, text
 
+from app.config import AGENDADOR_LIGADO, LER_LETALK_LIGADO
 from app.database import Base, SessionLocal, engine
 from app.models import Notificacao, SaldoCache, SistemaEstado
 from app.notas_versao import NOTAS_VERSAO
 from app.paths import FROZEN, app_dir
 from app.routers import (
-    admin_router, auth_router, dashboard_router, followize_router, funil_leads_router, historico_router, letalk_router, notificacoes_router,
+    admin_router, arvore_router, auth_router, redes_router, dashboard_router, followize_router, funil_leads_router, historico_router, jornada_router, letalk_router,
+    notificacoes_router,
 )
 from app.sync import DIAS_JANELA_SYNC_PADRAO, SyncEmAndamento, _sync_news, sync_all
 
-VERSAO_ATUAL = "0.60"
+VERSAO_ATUAL = "0.78"
 
 Base.metadata.create_all(bind=engine)
 
@@ -34,6 +36,16 @@ def _migrar_colunas_novas():
     if "notificacoes_lidas_ate" not in colunas_users:
         with engine.begin() as conn:
             conn.execute(text("ALTER TABLE users ADD COLUMN notificacoes_lidas_ate DATETIME"))
+
+    colunas_daily = {c["name"] for c in inspect(engine).get_columns("daily_metrics")}
+    if "leads_site" not in colunas_daily:
+        with engine.begin() as conn:
+            conn.execute(text("ALTER TABLE daily_metrics ADD COLUMN leads_site INTEGER DEFAULT 0"))
+
+    colunas_estado = {c["name"] for c in inspect(engine).get_columns("sistema_estado")}
+    if "meta_leads_mes" not in colunas_estado:
+        with engine.begin() as conn:
+            conn.execute(text("ALTER TABLE sistema_estado ADD COLUMN meta_leads_mes INTEGER"))
 
     colunas_brands = {c["name"] for c in inspect(engine).get_columns("brands")}
     if "orcamento_diario_real" not in colunas_brands:
@@ -80,7 +92,10 @@ def _migrar_colunas_novas():
     if "letalk_conferido_em" not in colunas_leads:
         with engine.begin() as conn:
             conn.execute(text("ALTER TABLE leads ADD COLUMN letalk_conferido_em DATETIME"))
-    for coluna, tipo in (("meta_lead_id", "VARCHAR"), ("meta_form_id", "VARCHAR"), ("meta_bruto", "TEXT")):
+    for coluna, tipo in (("meta_lead_id", "VARCHAR"), ("meta_form_id", "VARCHAR"), ("meta_bruto", "TEXT"),
+                         ("letalk_atendente", "VARCHAR"), ("letalk_atendente_id", "VARCHAR"),
+                         ("letalk_atendimento_em", "DATETIME"), ("canal", "VARCHAR"),
+                         ("letalk_link_id", "INTEGER"), ("letalk_link_titulo", "VARCHAR")):
         if coluna not in colunas_leads:
             with engine.begin() as conn:
                 conn.execute(text(f"ALTER TABLE leads ADD COLUMN {coluna} {tipo}"))
@@ -139,6 +154,9 @@ app.include_router(dashboard_router.router)
 app.include_router(followize_router.router)
 app.include_router(letalk_router.router)
 app.include_router(funil_leads_router.router)
+app.include_router(jornada_router.router)
+app.include_router(arvore_router.router)
+app.include_router(redes_router.router)
 app.include_router(notificacoes_router.router)
 app.include_router(historico_router.router)
 
@@ -168,15 +186,40 @@ def _rodar_sync_geral_agendado(days: int | None = None):
         db.close()
 
 
+# Última rodada da Letalk que terminou sem erro — só pra decidir o alerta de "Letalk parada"
+# (ver notificacoes.gerar_alerta_letalk). Começa em "agora" ao abrir o FEFO.
+_letalk_ultima_rodada_ok = datetime.utcnow()
+
+
 def _rodar_etiquetas_letalk_agendado():
+    global _letalk_ultima_rodada_ok
     from app import funil_leads
 
     db = SessionLocal()
     try:
-        print(f"[agendador] etiquetas da Letalk — {funil_leads.ler_etiquetas_letalk(db)}")
+        from app import letalk_links
+
+        print(f"[agendador] links da Letalk — {letalk_links.importar_entradas(db)}")
+    except Exception as exc:
+        db.rollback()
+        print(f"[agendador] falha lendo os links da Letalk: {exc}")
+    try:
+        resumo = funil_leads.ler_etiquetas_letalk(db)
+        print(f"[agendador] etiquetas da Letalk — {resumo}")
+        if resumo.get("parou") in (None, "limite de consultas da rodada"):
+            _letalk_ultima_rodada_ok = datetime.utcnow()
     except Exception as exc:
         db.rollback()
         print(f"[agendador] falha lendo etiquetas da Letalk: {exc}")
+        resumo = {"parou": f"erro de rede: {type(exc).__name__}"}
+    try:
+        from app import notificacoes
+
+        if notificacoes.gerar_alerta_letalk(db, resumo, _letalk_ultima_rodada_ok):
+            db.commit()
+    except Exception as exc:
+        db.rollback()
+        print(f"[agendador] falha gerando alerta da Letalk: {exc}")
     finally:
         db.close()
 
@@ -214,23 +257,60 @@ def _sync_atrasada_ao_ligar():
         _rodar_sync_geral_agendado(days=janela)
 
 
+# Vigia: o PC dormindo/desligado às 06h fazia a sincronização do dia simplesmente não acontecer
+# (o agendador descarta o horário perdido). A cada 30 min confere se o último dado tem mais de
+# 20h e, se tiver, sincroniza — no máximo uma tentativa a cada 2h, pra não martelar o Meta se
+# a falha for de token.
+_vigia_ultima_tentativa: datetime | None = None
+
+
+def _vigia_sync():
+    global _vigia_ultima_tentativa
+    agora = datetime.utcnow()
+    if _vigia_ultima_tentativa and agora - _vigia_ultima_tentativa < timedelta(hours=2):
+        return
+    _vigia_ultima_tentativa = agora
+    _sync_atrasada_ao_ligar()
+
+
+def _rodar_backup_agendado():
+    from app import backup
+
+    try:
+        feito = backup.fazer_backup()
+        if feito:
+            print(f"[agendador] backup do banco salvo em {feito}")
+    except Exception as exc:
+        print(f"[agendador] falha no backup do banco: {exc}")
+
+
 # Sincronização geral (Meta Ads, Google Ads, Instagram, funil, notícias): roda sozinha
 # às 06h todo dia, além de rodar quando alguém clica em "Atualizar dados" no dashboard.
 # Notícias também rodam de novo às 15h pra pegar matérias publicadas ao longo do dia.
-scheduler = BackgroundScheduler()
-scheduler.add_job(_rodar_sync_geral_agendado, CronTrigger(hour=6, minute=0))
-scheduler.add_job(_rodar_sync_news_agendado, CronTrigger(hour=15, minute=0))
-# Etiquetas da Letalk lidas lead a lead (ver funil_leads.ler_etiquetas_letalk): 5 rodadas no
-# horário comercial, cada uma com limite de consultas. Sem LETALK_SESSION_TOKEN não faz nada.
-scheduler.add_job(_rodar_etiquetas_letalk_agendado, CronTrigger(hour="8-20/3", minute=30))
-# Leads dos formulários do Meta de hora em hora, das 7h às 23h (só lê formulário que mudou).
-scheduler.add_job(_rodar_leads_meta_agendado, CronTrigger(hour="7-23", minute=10))
-scheduler.start()
+# misfire_grace_time: se o PC estava dormindo na hora marcada, roda assim que acordar (até 6h
+# depois) em vez de pular; coalesce junta várias perdidas numa só; max_instances evita a mesma
+# tarefa rodando duas vezes ao mesmo tempo.
+scheduler = BackgroundScheduler(job_defaults={"misfire_grace_time": 6 * 3600, "coalesce": True, "max_instances": 1})
+if AGENDADOR_LIGADO:
+    scheduler.add_job(_rodar_sync_geral_agendado, CronTrigger(hour=6, minute=0))
+    scheduler.add_job(_rodar_sync_news_agendado, CronTrigger(hour=15, minute=0))
+    # Etiquetas da Letalk lidas lead a lead (ver funil_leads.ler_etiquetas_letalk): 5 rodadas no
+    # horário comercial, cada uma com limite de consultas. Sem LETALK_SESSION_TOKEN não faz nada.
+    if LER_LETALK_LIGADO:
+        scheduler.add_job(_rodar_etiquetas_letalk_agendado, CronTrigger(hour="8-20/3", minute=30))
+    # Leads dos formulários do Meta de hora em hora, das 7h às 23h (só lê formulário que mudou).
+    scheduler.add_job(_rodar_leads_meta_agendado, CronTrigger(hour="7-23", minute=10))
+    scheduler.add_job(_vigia_sync, CronTrigger(minute="*/30"))
+    scheduler.add_job(_rodar_backup_agendado, CronTrigger(hour="*", minute=45))  # 1 cópia por dia
+    scheduler.start()
 
-# Roda em thread separada — uma sincronização de 20+ contas pode levar minutos e não pode
-# travar o servidor de responder requisições enquanto isso (já aconteceu: o servidor ficava
-# mudo até a sincronização inteira terminar).
-threading.Thread(target=_sync_atrasada_ao_ligar, daemon=True).start()
+    # Roda em thread separada — uma sincronização de 20+ contas pode levar minutos e não pode
+    # travar o servidor de responder requisições enquanto isso (já aconteceu: o servidor ficava
+    # mudo até a sincronização inteira terminar).
+    threading.Thread(target=_sync_atrasada_ao_ligar, daemon=True).start()
+    threading.Thread(target=_rodar_backup_agendado, daemon=True).start()
+else:
+    print("[agendador] desligado (FEFO_AGENDADOR=0) — esta cópia só mostra o que já está no banco")
 
 # Empacotado (.exe), media/ e frontend/ moram do lado do executável; rodando do código,
 # continuam onde sempre estiveram (backend/media e a raiz do repo), sem mudar nada pra quem já

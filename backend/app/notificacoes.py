@@ -667,6 +667,42 @@ def gerar_alertas_token(db: Session) -> int:
     return criadas
 
 
+LETALK_HORAS_SEM_LEITURA = 18  # a pausa da noite (20h30 -> 08h30) já dá 12h
+
+
+def gerar_alerta_letalk(db: Session, resumo: dict, ultima_rodada_ok: datetime | None) -> int:
+    """Avisa no sino quando a leitura das etiquetas da Letalk para — sem isso simulação/test
+    drive/venda param de entrar no funil em silêncio. No máximo um aviso por dia.
+
+    - Sessão recusada/vazia (`LetalkSemAcesso`): avisa na hora, não adianta insistir.
+    - Erro de rede: só avisa se a última rodada que funcionou (`ultima_rodada_ok`, guardada
+      em memória pelo agendador — zera ao reabrir o FEFO) tiver mais de
+      `LETALK_HORAS_SEM_LEITURA` horas (uma rodada perdida a próxima recupera)."""
+    parou = resumo.get("parou") or ""
+    if not parou or parou == "limite de consultas da rodada":
+        return 0
+    sem_acesso = not parou.startswith("erro de rede")
+    if not sem_acesso:
+        if ultima_rodada_ok and datetime.utcnow() - ultima_rodada_ok < timedelta(hours=LETALK_HORAS_SEM_LEITURA):
+            return 0
+    inicio_hoje = datetime.combine(date.today(), datetime.min.time())
+    if db.query(Notificacao).filter(Notificacao.tipo == "letalk_parada", Notificacao.criado_em >= inicio_hoje).first():
+        return 0
+    if sem_acesso:
+        mensagem = (
+            "O FEFO não conseguiu entrar na Letalk (sessão expirada ou desconectada). Simulação, "
+            "test drive e venda pararam de entrar no funil — gere uma sessão nova e troque no FEFO. "
+            f"Detalhe: {parou}"
+        )
+    else:
+        mensagem = (
+            f"A Letalk não responde há mais de {LETALK_HORAS_SEM_LEITURA}h ({parou}). As etiquetas "
+            "voltam a ser lidas sozinhas quando ela responder."
+        )
+    db.add(Notificacao(tipo="letalk_parada", titulo="Leitura da Letalk parada", mensagem=mensagem))
+    return 1
+
+
 def gerar_alerta_falha_sync(db: Session, falhas: list[str]) -> int:
     """Uma notificação só por dia resumindo as falhas da sincronização — não uma por falha
     (rodaria 2x/dia + cada "Atualizar" clicado, e a mesma causa costuma persistir por dias)."""

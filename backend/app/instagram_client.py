@@ -52,6 +52,28 @@ def get_follower_gain_daily(instagram_business_id: str, token: str, days: int = 
     return linhas
 
 
+def get_insights_do_dia(instagram_business_id: str, token: str, dia: date) -> dict:
+    """Começaram a seguir, deixaram de seguir e visitas ao perfil num dia. Duas consultas:
+    `follows_and_unfollows` precisa do breakdown por tipo e `profile_views` não aceita breakdown.
+    No breakdown, FOLLOWER = quem começou a seguir e NON_FOLLOWER = quem deixou de seguir."""
+    base = {"period": "day", "metric_type": "total_value",
+            "since": dia.isoformat(), "until": (dia + timedelta(days=1)).isoformat()}
+    seg = _get(f"{instagram_business_id}/insights", token,
+               {**base, "metric": "follows_and_unfollows", "breakdown": "follow_type"})
+    novos = perdas = 0
+    for m in seg.get("data") or []:
+        for b in (m.get("total_value") or {}).get("breakdowns") or []:
+            for r in b.get("results") or []:
+                tipo = (r.get("dimension_values") or [None])[0]
+                if tipo == "FOLLOWER":
+                    novos = int(r.get("value") or 0)
+                elif tipo == "NON_FOLLOWER":
+                    perdas = int(r.get("value") or 0)
+    vis = _get(f"{instagram_business_id}/insights", token, {**base, "metric": "profile_views"})
+    visitas = sum(int((m.get("total_value") or {}).get("value") or 0) for m in vis.get("data") or [])
+    return {"novos": novos, "perdas": perdas, "visitas_perfil": visitas}
+
+
 def get_media(instagram_business_id: str, token: str, limit: int = 50) -> list[dict]:
     """Últimos posts da conta. Uma chamada só, reaproveitada por quem precisa: o melhor post
     do período e a coleta de comentários (comments_count e permalink já vêm aqui, então

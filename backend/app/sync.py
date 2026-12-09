@@ -93,24 +93,12 @@ class SyncEmAndamento(Exception):
 
 
 def _brand_matches_campaign(brand: Brand, campaign_name: str) -> bool:
-    # Mesma regra duplicada em meta_client._campaign_matches_filter (import circular impede
-    # reaproveitar uma só função) — mudou aqui, muda lá também.
-    if not brand.campaign_filter:
-        return True  # conta não compartilhada: tudo pertence à única marca
-    if brand.campaign_filter.startswith("!"):
-        # Exclusão: a conta é "dedicada" a essa marca, mas tem uma campanha de outra
-        # cidade/marca misturada por engano (aconteceu com Jeep Ji-Paraná/Porto Velho) — em
-        # vez de exigir um prefixo exato (os nomes reais nem sempre são consistentes), só
-        # exclui quem contém o texto informado e aceita todo o resto da conta.
-        return brand.campaign_filter[1:].lower() not in campaign_name.lower()
-    # Contém, não "começa com": só prefixo quebrou silenciosamente pra BMW Auto Dourados e
-    # Motorrad Dourados quando quem gerencia as campanhas da Dourados mudou a convenção de
-    # nome (deixou de por "BMW AUTO DDS"/"MOTORRAD DDS" logo no início) — 46 dias (01/08 a
-    # 15/09/2026) com investimento, lead, orçamento real, mapa de calor e criativo ZERADOS
-    # pras duas marcas, sem erro nenhum aparecer, porque a query só filtrava e não sobrava
-    # nada. As outras 6 marcas que dividem conta já batiam com prefixo OU substring (uma
-    # implica a outra), então essa troca não muda nada pra elas.
-    return brand.campaign_filter.lower() in campaign_name.lower()
+    # Regra única em meta_client._campaign_matches_filter (contém o texto; "!" exclui; ";"
+    # separa alternativas). Histórico: só prefixo quebrou BMW Auto/Motorrad Dourados em 09/2026
+    # (46 dias zerados); "!" nasceu pra Jeep Ji-Paraná; ";" pra Ram (ACRE/RIO BRANCO).
+    from app.meta_client import _campaign_matches_filter
+
+    return _campaign_matches_filter(brand.campaign_filter, campaign_name)
 
 
 def _demo_row_for_brand(brand: Brand, day: date, rng: random.Random) -> dict:
@@ -196,10 +184,11 @@ def _sync_meta_account(
             brand_rows = [r for r in insights if _brand_matches_campaign(brand, r["campaign_name"])]
             by_date: dict[str, dict] = {}
             for r in brand_rows:
-                d = by_date.setdefault(r["data"], {"gasto": 0.0, "leads_formulario": 0, "leads_whatsapp": 0})
+                d = by_date.setdefault(r["data"], {"gasto": 0.0, "leads_formulario": 0, "leads_whatsapp": 0, "leads_site": 0})
                 d["gasto"] += r["gasto"]
                 d["leads_formulario"] += r["leads_formulario"]
                 d["leads_whatsapp"] += r["leads_whatsapp"]
+                d["leads_site"] += r.get("leads_site", 0)
             for data_str, row in by_date.items():
                 day = datetime.strptime(data_str, "%Y-%m-%d").date()
                 _upsert_daily_metric(db, brand.id, day, row, fonte="meta")
@@ -318,19 +307,13 @@ DIAS_JANELA_SYNC_PADRAO = 7
 def sync_all(db: Session, days: int = DIAS_JANELA_SYNC_PADRAO) -> dict:
     global _sync_started_at
     if not _sync_lock.acquire(blocking=False):
-        presa_ha_muito_tempo = _sync_started_at is not None and (time.monotonic() - _sync_started_at) > SYNC_TIMEOUT_SECONDS
-        if not presa_ha_muito_tempo:
-            raise SyncEmAndamento()
-        # A sincronização anterior está rodando há mais de 15 minutos sem terminar — trata
-        # como travada/abandonada em vez de bloquear os próximos cliques em "Atualizar" pra
-        # sempre. Destrava à força e tenta de novo.
-        print("[sync] sincronização anterior parece travada (>15min) — destravando e seguindo mesmo assim")
-        try:
-            _sync_lock.release()
-        except RuntimeError:
-            pass
-        if not _sync_lock.acquire(blocking=False):
-            raise SyncEmAndamento()
+        # Antes, depois de 15 min a trava era liberada "à força" — mas a sincronização antiga
+        # continuava rodando, e as duas (às vezes três) gravavam juntas: "database is locked" e
+        # erro de duplicidade. Toda chamada de rede tem timeout, então uma sincronização sempre
+        # termina; aqui só avisa no console se estiver demorando demais.
+        if _sync_started_at is not None and (time.monotonic() - _sync_started_at) > SYNC_TIMEOUT_SECONDS:
+            print("[sync] a sincronização anterior está rodando há mais de 15 min — aguardando ela terminar")
+        raise SyncEmAndamento()
     _sync_started_at = time.monotonic()
     try:
         return _sync_all(db, days)
@@ -475,14 +458,32 @@ def _sync_all(db: Session, days: int = DIAS_JANELA_SYNC_PADRAO) -> dict:
         print(f"[sync] falha ao sincronizar Instagram: {exc}")
         contas_instagram, dados_instagram = 0, {}
 
+    # Aba Redes Sociais: objetivo dos conjuntos e insights diários do Instagram (commit próprio).
     try:
-        comentarios_novos = _sync_social(db, dados_instagram)
-        db.commit()
+        from app import redes_desempenho
+
+        r = redes_desempenho.coletar(db)
+        if r.get("conjuntos_erro") or r.get("insights_erro") or (r.get("insights") or {}).get("erros"):
+            print(f"[sync] redes sociais (insights): {r}")
     except Exception as exc:
         db.rollback()
-        falhas.append(f"Redes sociais: {exc}")
-        print(f"[sync] falha ao sincronizar redes sociais: {exc}")
-        comentarios_novos = 0
+        print(f"[sync] falha nos insights de redes sociais: {exc}")
+
+    # API de Conversões: etapas do funil de volta ao Meta (desligado por padrão, ver
+    # config.META_CAPI_MODO). Commit próprio; erro aqui não derruba a sincronização.
+    try:
+        from app import conversoes_meta
+
+        r = conversoes_meta.enviar(db)
+        if r.get("enviados") or r.get("erro"):
+            print(f"[sync] API de Conversões: {r}")
+    except Exception as exc:
+        db.rollback()
+        print(f"[sync] falha na API de Conversões: {exc}")
+
+    # Comentários do Instagram: desligado na 0.76 (a tela de comentários saiu na 0.75 e o Felipe
+    # pediu pra parar a coleta). _sync_social continua aqui caso volte um dia.
+    comentarios_novos = 0
 
     erros_google: list[tuple[str, str]] = []
     try:
@@ -1263,12 +1264,15 @@ def _gerar_criativos_demo(db: Session, brand: Brand, since: str, until: str) -> 
 
 def _upsert_daily_metric(db: Session, brand_id: int, day: date, row: dict, fonte: str):
     metric = db.query(DailyMetric).filter(DailyMetric.brand_id == brand_id, DailyMetric.data == day).first()
+    if metric and metric.fonte == "manual":
+        return  # dia corrigido à mão: a sincronização nunca sobrescreve
     if not metric:
         metric = DailyMetric(brand_id=brand_id, data=day)
         db.add(metric)
     metric.gasto = row["gasto"]
     metric.leads_formulario = row["leads_formulario"]
     metric.leads_whatsapp = row["leads_whatsapp"]
+    metric.leads_site = row.get("leads_site", 0)
     metric.fonte = fonte
 
 

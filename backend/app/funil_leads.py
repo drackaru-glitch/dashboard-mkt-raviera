@@ -19,6 +19,8 @@ from datetime import date, datetime, timedelta, timezone
 
 import httpx
 
+from sqlalchemy import or_
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.models import AdDailyMetric, AnuncioMeta, FollowizeTeamMap, Lead, LeadEvento
@@ -267,14 +269,12 @@ def _brand_do_time(db: Session, unidade: str | None) -> int | None:
 # "Test Drive"). Etiqueta que não bate com nenhum trecho é ignorada.
 # Etiquetas existentes na Letalk em 30/11/2026 (conferido na tela): AGENDAMENTO TEST DRIVE,
 # SIMULAÇÃO, VENDA, Cliente Frio, clientes de evento nissan, Clientes Emilli/Leticia/Vivian,
-# Lead já existente, Teste Agente. Não existe etiqueta de "não respondeu": o "Não Responderam"
-# que chega ao Meta é um evento que o bot manda direto, sem etiqueta — o trecho fica aqui caso
-# um dia vire etiqueta.
+# Lead já existente, Teste Agente. "Não respondeu" saiu do funil em 02/12/2026 (Felipe: só
+# quem respondeu interessa).
 ETAPAS_POR_TAG = (
     ("simulacao", "simulacao"),
     ("test drive", "test_drive"),
     ("teste drive", "test_drive"),
-    ("nao respond", "nao_respondeu"),
 )
 # Venda é por nome exato: "venda" como trecho pegaria qualquer etiqueta que um dia tenha
 # "venda" no meio do nome.
@@ -344,7 +344,7 @@ def processar_letalk(db: Session, payload: dict) -> Lead | None:
 # Enquanto os bots da empresa não avisam o FEFO (decisão de 30/11/2026: não mexer neles), as
 # etiquetas são LIDAS da Letalk lead a lead (app.letalk_client, só GET). Cada consulta custa
 # uma chamada no login de alguém, então: só leads dos últimos 30 dias, quanto mais novo mais
-# vezes, e no máximo LETALK_MAX_CONSULTAS_POR_RODADA por rodada (os mais atrasados primeiro).
+# vezes, e no máximo LETALK_MAX_CONSULTAS_POR_RODADA por rodada (nunca lidos primeiro, dos mais novos pros mais antigos).
 
 # (idade máxima do lead, de quanto em quanto tempo reler as etiquetas dele)
 _RELEITURA_POR_IDADE = (
@@ -398,8 +398,89 @@ def etiquetas_com_data(cliente: dict) -> list[tuple[str, datetime | None]]:
     return saida
 
 
+# Folga pra etiqueta posta um pouco antes do lead entrar no FEFO (relógios/fuso diferentes).
+ETIQUETA_TOLERANCIA = timedelta(days=1)
+
+
 class _LimiteDaRodada(Exception):
     pass
+
+
+def _data_letalk(valor) -> datetime | None:
+    """A Letalk manda data em ISO ou no formato do JavaScript ("Wed Dec 02 2026 12:21:09 GMT+0")."""
+    dt = _data_iso_utc(valor)
+    if dt or not valor:
+        return dt
+    try:
+        return datetime.strptime(str(valor)[:24], "%a %b %d %Y %H:%M:%S")
+    except ValueError:
+        return None
+
+
+def atendente_das_conversas(chats: list[dict]) -> tuple[str, str, datetime | None] | None:
+    """(nome, id, início do atendimento) do atendimento humano mais recente nas conversas."""
+    achados = []
+    for c in chats:
+        at = c.get("attendance") or {}
+        if at.get("userName") and at.get("userId") is not None:
+            achados.append((str(at["userName"]).strip(), str(at["userId"]), _data_letalk(at.get("createdAt"))))
+    if not achados:
+        return None
+    return max(achados, key=lambda a: a[2] or datetime.min)
+
+
+# Quantas conversas do contato (as mais recentes) abrir pra achar o atendente pelas mensagens.
+CONVERSAS_PARA_ATENDENTE = 1  # quase todo contato tem uma conversa só; cada uma a mais custa uma consulta
+_ASSINATURA = re.compile(r"^\*([^*\n]{2,60}):\*")
+_EVENTO_ATENDENTE = re.compile(r"^Atendente \*([^*\n]{2,60})\*")
+
+
+def atendente_das_mensagens(mensagens: list[dict], desde: datetime | None = None) -> tuple[str, str, datetime | None] | None:
+    """Quem atendeu, pelas mensagens: a Letalk esvazia `attendance` quando o atendimento é
+    finalizado, mas as mensagens do atendente vêm assinadas ("*Julia Medeiros:*") e os avisos
+    do sistema dizem "Atendente *Fulana* ...". Fica o atendente humano mais recente; o início é
+    a primeira mensagem dele na conversa. O bot não assina, então não entra. `desde`: ignora o
+    que é anterior à entrada do lead (cliente que voltou não herda o atendente antigo)."""
+    por_usuario: dict[str, dict] = {}
+    for m in mensagens:
+        uid = m.get("userId")
+        texto = (m.get("content") or "").strip()
+        achou = (_ASSINATURA.match(texto) if m.get("sentByCustomer") else None) or _EVENTO_ATENDENTE.match(texto)
+        if uid is None or not achou:
+            continue
+        quando = _data_letalk(m.get("createdAt"))
+        if desde and quando and quando < desde:
+            continue
+        d = por_usuario.setdefault(str(uid), {"nome": achou.group(1).strip(), "ultima": quando, "primeira": quando})
+        if quando and (not d["ultima"] or quando > d["ultima"]):
+            d["ultima"] = quando
+        if quando and (not d["primeira"] or quando < d["primeira"]):
+            d["primeira"] = quando
+    if not por_usuario:
+        return None
+    uid, d = max(por_usuario.items(), key=lambda kv: kv[1]["ultima"] or datetime.min)
+    # O início real: a primeira mensagem desse usuário (ex.: "Atendimento assumido pelo...").
+    for m in mensagens:
+        if str(m.get("userId")) == uid:
+            quando = _data_letalk(m.get("createdAt"))
+            if desde and quando and quando < desde:
+                continue
+            if quando and (not d["primeira"] or quando < d["primeira"]):
+                d["primeira"] = quando
+    return d["nome"], uid, d["primeira"]
+
+
+def _atendente(chats: list[dict], consultar, desde: datetime | None = None) -> tuple[str, str, datetime | None] | None:
+    """Atendimento aberto (campo `attendance`) ou, se já foi finalizado, pelas mensagens das
+    conversas mais recentes do contato. `consultar(funcao, *args)` conta a consulta na rodada."""
+    from app import letalk_client
+
+    achado = atendente_das_conversas(chats)
+    if achado and (not desde or not achado[2] or achado[2] >= desde):
+        return achado
+    recentes = sorted(chats, key=lambda c: c.get("id") or 0, reverse=True)[:CONVERSAS_PARA_ATENDENTE]
+    achados = [a for a in (atendente_das_mensagens(consultar(letalk_client.mensagens, c), desde) for c in recentes) if a]
+    return max(achados, key=lambda a: a[2] or datetime.min) if achados else None
 
 
 def ler_etiquetas_letalk(db: Session, limite: int | None = None, pausa: float | None = None) -> dict:
@@ -410,7 +491,8 @@ def ler_etiquetas_letalk(db: Session, limite: int | None = None, pausa: float | 
     from app import letalk_client
     from app.config import LETALK_MAX_CONSULTAS_POR_RODADA, LETALK_PAUSA_ENTRE_CONSULTAS
 
-    resumo = {"leads": 0, "consultas": 0, "etapas_novas": 0, "sem_contato": 0, "parou": None}
+    resumo = {"leads": 0, "consultas": 0, "etapas_novas": 0, "sem_contato": 0, "etiquetas_antigas": 0,
+              "erros": 0, "parou": None}
     if not letalk_client.disponivel():
         resumo["parou"] = "sem LETALK_SESSION_TOKEN"
         return resumo
@@ -420,13 +502,18 @@ def ler_etiquetas_letalk(db: Session, limite: int | None = None, pausa: float | 
     agora = datetime.utcnow()
     candidatos = (
         db.query(Lead)
-        .filter(Lead.telefone.isnot(None), Lead.criado_em >= agora - _RELEITURA_POR_IDADE[-1][0])
+        .filter(or_(Lead.telefone.isnot(None), Lead.letalk_client_ids.isnot(None)),
+                Lead.criado_em >= agora - _RELEITURA_POR_IDADE[-1][0])
         .all()
     )
     com_venda = {lid for (lid,) in db.query(LeadEvento.lead_id).filter(LeadEvento.etapa == "venda")}
-    fila = [l for l in candidatos if l.id not in com_venda and _precisa_reler(l, agora)]
-    # Nunca lidos primeiro; depois os que estão há mais tempo sem leitura.
-    fila.sort(key=lambda l: (l.letalk_conferido_em is not None, l.letalk_conferido_em or l.criado_em))
+    # Lead com venda não precisa reler etiqueta, mas entra uma vez a mais se ainda falta quem atendeu.
+    fila = [l for l in candidatos if _precisa_reler(l, agora)
+            and (l.id not in com_venda or (l.letalk_client_ids and not l.letalk_atendente))]
+    # Nunca lidos primeiro, os MAIS NOVOS antes (fila atrasada não pode segurar o mês corrente);
+    # depois as releituras, as que estão há mais tempo sem leitura antes.
+    fila.sort(key=lambda l: (0, -l.criado_em.timestamp()) if l.letalk_conferido_em is None
+              else (1, l.letalk_conferido_em.timestamp()))
 
     def consultar(funcao, *args):
         if resumo["consultas"] >= limite:
@@ -439,21 +526,51 @@ def ler_etiquetas_letalk(db: Session, limite: int | None = None, pausa: float | 
     try:
         for lead in fila:
             ids = [i for i in (lead.letalk_client_ids or "").split(",") if i]
-            if not ids:
+            if not ids and lead.telefone:
                 ids = consultar(_ids_letalk_do_telefone, lead.telefone)
                 lead.letalk_client_ids = ",".join(ids) or None
             etiquetas = []
             for cid in ids:
                 etiquetas += etiquetas_com_data(consultar(letalk_client.cliente, cid))
+            if ids and not lead.letalk_atendente:
+                chats = []
+                for cid in ids:
+                    chats += consultar(letalk_client.conversas, cid)
+                atendente = _atendente(chats, consultar, lead.criado_em - ETIQUETA_TOLERANCIA)
+                if atendente:
+                    lead.letalk_atendente, lead.letalk_atendente_id, lead.letalk_atendimento_em = atendente
+            # A etiqueta é do CONTATO, não do lead: cliente que já tinha "SIMULAÇÃO" de meses
+            # atrás e voltou por um anúncio novo não pode levar essa etapa pro lead novo (em
+            # 02/12/2026 eram 33 simulações e 17 test drives assim). Só vale etiqueta posta
+            # depois da entrada do lead, com 1 dia de folga. Uma etapa por lead (a mais antiga
+            # que vale) — duas etiquetas da mesma etapa derrubavam a rodada na chave única.
+            corte = lead.criado_em - ETIQUETA_TOLERANCIA if lead.criado_em else None
+            etapas: dict[str, datetime] = {}
             for nome, quando in etiquetas:
+                quando = quando or agora
+                if corte and quando < corte:
+                    resumo["etiquetas_antigas"] += 1
+                    continue
                 for etapa in etapas_das_tags([nome]):
-                    if registrar_etapa(db, lead, etapa, quando or agora, "letalk"):
+                    if etapa not in etapas or quando < etapas[etapa]:
+                        etapas[etapa] = quando
+            try:
+                for etapa, quando in etapas.items():
+                    if registrar_etapa(db, lead, etapa, quando, "letalk"):
                         resumo["etapas_novas"] += 1
-            if not ids:
-                resumo["sem_contato"] += 1
-            lead.letalk_conferido_em = agora
-            resumo["leads"] += 1
-            db.commit()
+                if not ids:
+                    resumo["sem_contato"] += 1
+                lead.letalk_conferido_em = agora
+                resumo["leads"] += 1
+                db.commit()
+            except SQLAlchemyError as exc:
+                # Erro de banco num lead não pode parar a rodada nem prender esse lead no topo
+                # da fila pra sempre: desfaz, marca como conferido e segue.
+                db.rollback()
+                resumo["erros"] += 1
+                print(f"[letalk] erro gravando lead {lead.id}: {type(exc).__name__}: {exc}")
+                lead.letalk_conferido_em = agora
+                db.commit()
     except _LimiteDaRodada:
         db.rollback()  # o lead do meio fica pra próxima rodada
         resumo["parou"] = "limite de consultas da rodada"
@@ -466,6 +583,49 @@ def ler_etiquetas_letalk(db: Session, limite: int | None = None, pausa: float | 
         db.rollback()
         resumo["parou"] = f"erro de rede: {type(exc).__name__}"
     return resumo
+
+def preencher_atendentes(db: Session, limite: int = 300, pausa: float = 1.0, desde: datetime | None = None) -> dict:
+    """Leitura avulsa (só GET) de quem atendeu, pros leads que já têm contato na Letalk e ainda
+    não têm atendente — inclusive os antigos, que a rodada normal não relê. Mais novos primeiro.
+    Uma chamada por contato; rodar só com OK (usa o login de alguém na Letalk)."""
+    import time
+
+    from app import letalk_client
+
+    resumo = {"leads": 0, "achados": 0, "consultas": 0, "parou": None}
+    q = db.query(Lead).filter(Lead.letalk_client_ids.isnot(None), Lead.letalk_atendente.is_(None))
+    if desde:
+        q = q.filter(Lead.criado_em >= desde)
+
+    def consultar(funcao, *args):
+        if resumo["consultas"] >= limite:
+            raise _LimiteDaRodada
+        if resumo["consultas"]:
+            time.sleep(pausa)
+        resumo["consultas"] += 1
+        return funcao(*args)
+
+    try:
+        for lead in q.order_by(Lead.criado_em.desc()).all():
+            chats = []
+            for cid in [i for i in lead.letalk_client_ids.split(",") if i]:
+                chats += consultar(letalk_client.conversas, cid)
+            resumo["leads"] += 1
+            atendente = _atendente(chats, consultar, lead.criado_em - ETIQUETA_TOLERANCIA)
+            if atendente:
+                lead.letalk_atendente, lead.letalk_atendente_id, lead.letalk_atendimento_em = atendente
+                resumo["achados"] += 1
+                db.commit()
+    except _LimiteDaRodada:
+        resumo["parou"] = "limite"
+    except letalk_client.LetalkSemAcesso as exc:
+        db.rollback()
+        resumo["parou"] = str(exc)
+    except httpx.HTTPError as exc:
+        db.rollback()
+        resumo["parou"] = f"erro de rede: {type(exc).__name__}"
+    return resumo
+
 
 def processar_followize(db: Session, evento: str, payload: dict) -> Lead | None:
     """Aplica um aviso do Followize no funil. `evento`: "lead_criado" | "proposta_submetida" |
@@ -494,6 +654,7 @@ def processar_followize(db: Session, evento: str, payload: dict) -> Lead | None:
             # Lead que veio do formulário do Meta já tem anúncio exato e origem certa: fica.
             if dados["criado_em"] and dados["criado_em"] < lead.criado_em:
                 lead.criado_em = dados["criado_em"]  # a entrada de verdade é a do Followize
+                lead.canal = None  # entrou pelo formulário, antes do link da Letalk
                 etapa_lead = db.query(LeadEvento).filter(LeadEvento.lead_id == lead.id, LeadEvento.etapa == "lead").first()
                 if etapa_lead:
                     etapa_lead.ocorrido_em = lead.criado_em

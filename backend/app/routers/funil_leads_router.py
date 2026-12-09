@@ -15,9 +15,10 @@ do grupo clicado pra /funil-leads/leads e recebe exatamente os leads que formara
 
 import hashlib
 import json
+import unicodedata
 from datetime import date, datetime, time, timedelta
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Response
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
@@ -25,13 +26,15 @@ from app.auth import allowed_brand_ids, get_current_user
 from app.database import get_db
 from app.funil_leads import _FUSO_CONTAS, extrair_id_anuncio, normalizar_nome, normalizar_telefone
 from app.letalk_client import disponivel as letalk_disponivel
+from app import xlsx_simples
+from app.letalk_links import CANAIS
 from app.models import (AdAccount, AdDailyMetric, AnuncioMeta, Brand, FollowizeLeadEvent, Lead, LeadEvento,
                         LetalkLeadEvent, User)
 
 router = APIRouter(prefix="/api", tags=["funil-leads"])
 
-ETAPAS = ["lead", "nao_respondeu", "simulacao", "test_drive", "venda"]
-NOMES_ETAPA = {"lead": "Entrou como lead", "nao_respondeu": "Não respondeu", "simulacao": "Simulação",
+ETAPAS = ["lead", "simulacao", "test_drive", "venda"]
+NOMES_ETAPA = {"lead": "Entrou como lead", "simulacao": "Simulação",
                "test_drive": "Test drive", "venda": "Venda", "proposta": "Proposta", "perdido": "Perdido"}
 FOLLOWIZE_LEAD_URL = "https://app.followize.com.br/leads/{}"
 META_AD_URL = "https://adsmanager.facebook.com/adsmanager/manage/ads?act={}&selected_ad_ids={}"
@@ -57,9 +60,89 @@ def plataforma(*textos: str | None) -> str:
     return "Não informado"
 
 
-def _montar(db: Session, user: User, inicio: date, fim: date):
+# As fontes de lead do grupo (levantamento do Felipe, 07/12/2026), na ordem da pizza/legenda.
+FONTES = ["Instagram Ads", "Facebook Ads", "Google Ads", "Instagram Direct", "Facebook Direct",
+          "Google meu negócio", "Bio Instagram", "Site"]
+FONTE_NAO_INFORMADA = "Não informado"
+
+
+def fonte_do_lead(l: Lead, *extras: str | None) -> str:
+    """Em qual das FONTES o lead entra. Link rastreável da Letalk decide primeiro (bio, WhatsApp
+    de anúncio, Google meu negócio, MidiaMax); senão, a origem do formulário/Followize.
+    WhatsApp de anúncio do Meta conta como Instagram Ads e o MidiaMax como Site (Felipe, 07/12)."""
+    titulo = normalizar_nome(l.letalk_link_titulo)
+    if l.canal == "bio_instagram":
+        return "Bio Instagram"
+    if l.canal == "whatsapp_anuncio":
+        return "Instagram Ads"
+    if "google meu neg" in titulo or "gmn" in titulo.split():
+        return "Google meu negócio"
+    if l.canal == "outros":
+        return "Site"
+    alvo = normalizar_nome(" ".join(t for t in (l.origem, *extras) if t))
+    if not alvo:
+        return FONTE_NAO_INFORMADA
+    if "google meu neg" in alvo or "google my business" in alvo or "gmn" in alvo.split():
+        return "Google meu negócio"
+    if "google" in alvo or "youtube" in alvo:
+        return "Google Ads"
+    anuncio = "lead ads" in alvo or "ads" in alvo.split() or "anuncio" in alvo or "patrocinad" in alvo
+    if "instagram" in alvo or alvo == "ig":
+        if "bio" in alvo:
+            return "Bio Instagram"
+        return "Instagram Ads" if anuncio else "Instagram Direct"
+    if "facebook" in alvo or "messenger" in alvo or alvo == "fb":
+        return "Facebook Ads" if anuncio else "Facebook Direct"
+    if anuncio:  # "Lead Ads (facebook e instagram)" sem rede definida já caiu acima; sobra lead ads genérico
+        return "Instagram Ads"
+    if "site" in alvo or "form-site" in alvo or "portal" in alvo:
+        return "Site"
+    return FONTE_NAO_INFORMADA
+
+
+CANAIS_COM_GASTO = {None, "formulario", "whatsapp_anuncio"}  # Bio Instagram e Outros não têm verba
+
+
+def canal(l: Lead) -> str:
+    return l.canal or "formulario"
+
+
+def _validar_canal(c: str | None) -> str | None:
+    if c in (None, "", "todos"):
+        return None
+    if c not in CANAIS:
+        raise HTTPException(status_code=400, detail="Canal inválido.")
+    return c
+
+
+def canais_do_periodo(db: Session, user: User, inicio: date, fim: date) -> dict[str, int]:
+    """Quantos leads de cada canal entraram no período (pros botões de canal da tela)."""
+    permitidas = allowed_brand_ids(user, db)
+    q = db.query(Lead.canal).filter(Lead.criado_em >= _utc_do_dia_local(inicio),
+                                    Lead.criado_em < _utc_do_dia_local(fim + timedelta(days=1)))
+    if permitidas is not None:
+        q = q.filter(Lead.brand_id.in_(permitidas or [-1]))
+    saida = {c: 0 for c in CANAIS}
+    for (c,) in q:
+        saida[c or "formulario"] = saida.get(c or "formulario", 0) + 1
+    return saida
+
+
+def vendas_de_outra_safra(db: Session, permitidas, de: datetime, ate: datetime, ja_contados: set[int],
+                          filtro_canal: str | None = None) -> list[tuple[Lead, LeadEvento]]:
+    """Vendas que FECHARAM no período [de, ate) de leads que entraram fora dele. A venda conta no mês
+    em que fechou (Felipe, 09/12/2026); lead, simulação e test drive continuam pela safra."""
+    q = db.query(Lead, LeadEvento).join(LeadEvento, LeadEvento.lead_id == Lead.id).filter(
+        LeadEvento.etapa == "venda", LeadEvento.ocorrido_em >= de, LeadEvento.ocorrido_em < ate)
+    if permitidas is not None:
+        q = q.filter(Lead.brand_id.in_(permitidas or [-1]))
+    return [(l, e) for l, e in q.all() if l.id not in ja_contados and (not filtro_canal or canal(l) == filtro_canal)]
+
+
+def _montar(db: Session, user: User, inicio: date, fim: date, filtro_canal: str | None = None):
     """Gasto por anúncio + leads do período agrupados nas mesmas linhas. Devolve (linhas por
-    chave, leads, etapas de cada lead, chave da linha de cada lead, marcas visíveis)."""
+    chave, leads, etapas de cada lead, chave da linha de cada lead, marcas visíveis).
+    `filtro_canal`: só leads desse canal (ver app.letalk_links.CANAIS); None = todos."""
     if fim < inicio:
         raise HTTPException(status_code=400, detail="Data final antes da inicial.")
     permitidas = allowed_brand_ids(user, db)  # None = vê tudo
@@ -85,7 +168,7 @@ def _montar(db: Session, user: User, inicio: date, fim: date):
     metricas = db.query(AdDailyMetric).filter(AdDailyMetric.data >= inicio, AdDailyMetric.data <= fim)
     if permitidas is not None:
         metricas = metricas.filter(AdDailyMetric.brand_id.in_(permitidas or [-1]))
-    for m in metricas.all():
+    for m in (metricas.all() if filtro_canal in CANAIS_COM_GASTO else []):
         if m.gasto:
             linha(f"ad:{m.ad_id}", **dados_do_anuncio(m.ad_id, m.brand_id, m.nome_anuncio))["gasto"] += m.gasto
 
@@ -94,12 +177,25 @@ def _montar(db: Session, user: User, inicio: date, fim: date):
     q = db.query(Lead).filter(Lead.criado_em >= de, Lead.criado_em < ate)
     if permitidas is not None:
         q = q.filter(Lead.brand_id.in_(permitidas or [-1]))
-    leads = q.all()
+    leads = [l for l in q.all() if not filtro_canal or canal(l) == filtro_canal]
+    # Venda conta no mês em que FECHOU, não no mês em que o lead entrou (Felipe, 09/12/2026): entram
+    # também os leads de outros meses cuja venda caiu no período — só a venda deles conta aqui.
+    ids_periodo = {l.id for l in leads}
+    leads += [l for l, _ in vendas_de_outra_safra(db, permitidas, de, ate, ids_periodo, filtro_canal)]
     eventos: dict[int, dict[str, LeadEvento]] = {l.id: {} for l in leads}
     ids = list(eventos)
     for i in range(0, len(ids), 500):  # SQLite tem limite de parâmetros num IN
         for e in db.query(LeadEvento).filter(LeadEvento.lead_id.in_(ids[i:i + 500])):
             eventos[e.lead_id][e.etapa] = e
+    # Etapas que cada lead soma NESTE período: lead/simulação/test drive pela safra (mês em que o
+    # lead entrou); venda pela data em que fechou.
+    contadas: dict[int, set[str]] = {}
+    for l in leads:
+        ev = eventos[l.id]
+        c = {"lead", *(e for e in ("simulacao", "test_drive") if e in ev)} if l.id in ids_periodo else set()
+        if "venda" in ev and de <= ev["venda"].ocorrido_em < ate:
+            c.add("venda")
+        contadas[l.id] = c
 
     chave_do_lead: dict[int, str] = {}
     origens: dict[tuple, dict] = {}
@@ -107,6 +203,12 @@ def _montar(db: Session, user: User, inicio: date, fim: date):
         if l.ad_id:
             chave = f"ad:{l.ad_id}"
             alvo = linha(chave, **dados_do_anuncio(l.ad_id, l.brand_id, l.nome_anuncio))
+        elif l.letalk_link_id:
+            # Entrou por um link rastreável da Letalk: uma linha por link (o link não diz o anúncio)
+            chave = f"link:{l.letalk_link_id}"
+            alvo = linha(chave, brand_id=l.brand_id, marca=marcas.get(l.brand_id, "Sem marca"), ad_id=None,
+                         campanha=CANAIS.get(canal(l), "Link da Letalk"), conjunto="Link da Letalk",
+                         anuncio=l.letalk_link_titulo or "Link da Letalk")
         else:
             rotulo = {"ambiguo": "Anúncio não identificado (nome repetido)", "pendente": "Anúncio não identificado",
                       "sem_anuncio": "Sem anúncio (WhatsApp, site...)"}.get(l.vinculo, "Anúncio não identificado")
@@ -120,24 +222,28 @@ def _montar(db: Session, user: User, inicio: date, fim: date):
                 anuncio=rotulo if sem_anuncio else f"{l.nome_anuncio or '—'} · {rotulo.lower()}",
             )
         chave_do_lead[l.id] = chave
-        etapas_lead = eventos[l.id]
+        etapas_lead = contadas[l.id]
         for etapa in ETAPAS:
-            if etapa in etapas_lead or etapa == "lead":
+            if etapa in etapas_lead:
                 alvo[etapa] += 1
-        venda = etapas_lead.get("venda")
-        if venda is not None and venda.valor:
+        venda = eventos[l.id].get("venda")
+        if "venda" in etapas_lead and venda.valor:
             alvo["valor_vendas"] += venda.valor
-        chave_origem = (alvo["marca"], plataforma(l.origem))
+        chave_origem = (alvo["marca"], fonte_do_lead(l))
         o = origens.setdefault(chave_origem, {"marca": chave_origem[0], "plataforma": chave_origem[1], **{e: 0 for e in ETAPAS}})
         for etapa in ETAPAS:
-            if etapa in etapas_lead or etapa == "lead":
+            if etapa in etapas_lead:
                 o[etapa] += 1
-    return linhas, leads, eventos, chave_do_lead, marcas, list(origens.values())
+    return linhas, leads, eventos, chave_do_lead, marcas, list(origens.values()), contadas
 
 
 @router.get("/funil-leads")
-def get_funil_leads(inicio: date, fim: date, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    linhas, leads, _, _, _, origens = _montar(db, user, inicio, fim)
+def get_funil_leads(inicio: date, fim: date, canal: str | None = None,
+                    user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    filtro_canal = _validar_canal(canal)
+    linhas, leads, _, _, _, origens, contadas = _montar(db, user, inicio, fim, filtro_canal)
+    canais = canais_do_periodo(db, user, inicio, fim)
+    leads = [l for l in leads if "lead" in contadas[l.id]]  # só os que entraram no período
     vinculos: dict[str, int] = {}
     for l in leads:
         vinculos[l.vinculo] = vinculos.get(l.vinculo, 0) + 1
@@ -148,6 +254,7 @@ def get_funil_leads(inicio: date, fim: date, user: User = Depends(get_current_us
         "linhas": sorted(linhas.values(), key=lambda r: (-r["lead"], -r["gasto"])),
         "vinculos": vinculos,
         "origens": origens,
+        "canais": [{"id": c, "nome": n, "leads": canais.get(c, 0)} for c, n in CANAIS.items()],
         "meta": {
             "totalLeads": len(leads),
             "letalkAtivo": letalk_disponivel(),
@@ -163,9 +270,10 @@ class FiltroLeads(BaseModel):
     chaves: list[str] | None = None  # linhas do grupo clicado; None = tudo que a tela mostra
     marca: str | None = None
     plataforma: str | None = None  # "Instagram", "Facebook"... ou "Outros" (tudo fora da lista)
+    canal: str | None = None  # ver app.letalk_links.CANAIS; None = todos
 
 
-PLATAFORMAS_PRINCIPAIS = {"Instagram", "Facebook", "Google", "WhatsApp", "Site"}
+PLATAFORMAS_PRINCIPAIS = set(FONTES)
 
 
 @router.post("/funil-leads/leads")
@@ -173,7 +281,8 @@ def listar_leads(filtro: FiltroLeads, user: User = Depends(get_current_user), db
     """Os leads por trás de um número do funil (uma barra ou uma célula da tabela)."""
     if filtro.etapa not in ETAPAS:
         raise HTTPException(status_code=400, detail="Etapa inválida.")
-    linhas, leads, eventos, chave_do_lead, marcas, _ = _montar(db, user, filtro.inicio, filtro.fim)
+    linhas, leads, eventos, chave_do_lead, marcas, _, contadas = _montar(db, user, filtro.inicio, filtro.fim,
+                                                                _validar_canal(filtro.canal))
     chaves = set(filtro.chaves) if filtro.chaves is not None else None
     saida = []
     for l in leads:
@@ -183,23 +292,85 @@ def listar_leads(filtro: FiltroLeads, user: User = Depends(get_current_user), db
         if filtro.marca and linha["marca"] != filtro.marca:
             continue
         ev = eventos[l.id]
-        if filtro.etapa != "lead" and filtro.etapa not in ev:
+        if filtro.etapa not in contadas[l.id]:
             continue
         if filtro.plataforma:
-            p = plataforma(l.origem)
-            if (p if p in PLATAFORMAS_PRINCIPAIS else "Outros") != filtro.plataforma:
+            p = fonte_do_lead(l)
+            if (p if p in PLATAFORMAS_PRINCIPAIS else FONTE_NAO_INFORMADA) != filtro.plataforma:
                 continue
         alcancadas = [e for e in ETAPAS if e in ev or e == "lead"]
         quando = ev[filtro.etapa].ocorrido_em if filtro.etapa in ev else l.criado_em
         saida.append({
             "id": l.id, "nome": l.nome, "telefone": l.telefone, "marca": linha["marca"], "unidade": l.unidade,
             "entrouEm": _iso(l.criado_em), "etapaEm": _iso(quando), "etapaMaisAlta": alcancadas[-1],
-            "plataforma": plataforma(l.origem), "origem": l.origem,
+            "plataforma": fonte_do_lead(l), "origem": l.origem,
             "campanha": linha["campanha"], "conjunto": linha["conjunto"], "anuncio": linha["anuncio"],
             "vinculo": l.vinculo, "valorVenda": ev["venda"].valor if "venda" in ev else None,
+            "canal": CANAIS.get(canal(l)),
         })
     saida.sort(key=lambda x: x["etapaEm"] or "", reverse=True)
     return {"total": len(saida), "leads": saida[:500], "cortado": len(saida) > 500}
+
+
+def _local(dt: datetime | None) -> datetime | None:
+    """UTC sem fuso do banco -> horário das contas (Cuiabá), sem fuso, pro Excel."""
+    return (dt + _FUSO_CONTAS.utcoffset(None)) if dt else None
+
+
+def _fone(t: str | None) -> str | None:
+    return f"({t[2:4]}) {t[4:9]}-{t[9:]}" if t and len(t) == 13 else t
+
+
+VINCULO_TEXTO = {"id": "Certeza (ID no nome)", "nome": "Provável (pelo nome)", "ambiguo": "Incerto (nome repetido)",
+                 "pendente": "Não identificado", "sem_anuncio": "Sem anúncio"}
+
+
+@router.get("/funil-leads/exportar")
+def exportar_leads(inicio: date, fim: date, marca: str | None = None, canal: str | None = None,
+                   user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """Planilha .xlsx com os leads que entraram no período (mesma safra do funil), um por linha,
+    com as etapas que cada um atingiu. Tem nome, telefone e e-mail: só sai para quem pode ver o
+    funil, e só das marcas que a pessoa enxerga."""
+    if user.role != "admin" and not user.ver_funil:
+        raise HTTPException(status_code=403, detail="Sem permissão para exportar os leads do funil.")
+    linhas, leads, eventos, chave_do_lead, _, _, _ = _montar(db, user, inicio, fim, _validar_canal(canal))
+    colunas = [
+        {"titulo": "Entrou em", "largura": 17, "estilo": xlsx_simples.ESTILO_DATA_HORA},
+        {"titulo": "Nome", "largura": 28}, {"titulo": "Telefone", "largura": 17}, {"titulo": "E-mail", "largura": 30},
+        {"titulo": "Marca", "largura": 24}, {"titulo": "Unidade (Followize)", "largura": 22},
+        {"titulo": "Canal", "largura": 20},
+        {"titulo": "Plataforma", "largura": 13}, {"titulo": "Origem (Followize)", "largura": 22},
+        {"titulo": "Campanha", "largura": 36}, {"titulo": "Conjunto", "largura": 30}, {"titulo": "Anúncio", "largura": 36},
+        {"titulo": "Ligação com o anúncio", "largura": 22}, {"titulo": "Etapa mais alta", "largura": 15},
+        {"titulo": "Simulação em", "largura": 17, "estilo": xlsx_simples.ESTILO_DATA_HORA},
+        {"titulo": "Test drive em", "largura": 17, "estilo": xlsx_simples.ESTILO_DATA_HORA},
+        {"titulo": "Venda em", "largura": 17, "estilo": xlsx_simples.ESTILO_DATA_HORA},
+        {"titulo": "Valor da venda", "largura": 16, "estilo": xlsx_simples.ESTILO_MOEDA},
+    ]
+    saida = []
+    for l in sorted(leads, key=lambda x: x.criado_em):
+        linha = linhas[chave_do_lead[l.id]]
+        if marca and linha["marca"] != marca:
+            continue
+        ev = eventos[l.id]
+        alcancadas = [e for e in ETAPAS if e in ev or e == "lead"]
+        quando = lambda etapa: _local(ev[etapa].ocorrido_em) if etapa in ev else None  # noqa: E731
+        saida.append([
+            _local(l.criado_em), l.nome, _fone(l.telefone), l.email, linha["marca"], l.unidade,
+            CANAIS.get(l.canal or "formulario"), fonte_do_lead(l), l.origem, linha["campanha"], linha["conjunto"], linha["anuncio"],
+            VINCULO_TEXTO.get(l.vinculo, l.vinculo), {"lead": "Lead", "simulacao": "Simulação", "test_drive": "Test drive", "venda": "Venda"}[alcancadas[-1]],
+            quando("simulacao"), quando("test_drive"), quando("venda"),
+            ev["venda"].valor if "venda" in ev and ev["venda"].valor else None,
+        ])
+    conteudo = xlsx_simples.gerar_xlsx("Leads", colunas, saida)
+    ascii_ = unicodedata.normalize("NFKD", marca or "todas as marcas").encode("ascii", "ignore").decode()
+    sufixo = "-".join("".join(ch if ch.isalnum() else " " for ch in ascii_).split()).lower()
+    nome = f"leads-funil-{sufixo}-{inicio.isoformat()}-a-{fim.isoformat()}.xlsx"
+    return Response(
+        content=conteudo,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f'attachment; filename="{nome}"', "Cache-Control": "no-store"},
+    )
 
 
 _EXPLICA_VINCULO = {
@@ -312,7 +483,7 @@ def ficha_do_lead(lead_id: int, user: User = Depends(get_current_user), db: Sess
     return {
         "id": l.id, "nome": l.nome, "telefone": l.telefone, "email": l.email,
         "marca": marca.nome if marca else "Sem marca", "unidade": l.unidade, "entrouEm": _iso(l.criado_em),
-        "plataforma": plataforma(l.origem, tracking.get("Origem (tracking)"), tracking.get("Mídia (tracking)")),
+        "plataforma": fonte_do_lead(l, tracking.get("Origem (tracking)"), tracking.get("Mídia (tracking)")),
         "origem": l.origem,
         "followize": {"id": l.followize_lead_id, "link": FOLLOWIZE_LEAD_URL.format(l.followize_lead_id)
                       if l.followize_lead_id and l.followize_lead_id.isdigit() else None, "avisos": avisos},
@@ -327,49 +498,6 @@ def ficha_do_lead(lead_id: int, user: User = Depends(get_current_user), db: Sess
             for e in sorted(db.query(LeadEvento).filter(LeadEvento.lead_id == l.id), key=lambda e: e.ocorrido_em)
         ],
     }
-
-
-# Eventos que os bots da Letalk mandam ao pixel do Meta. O Meta só devolve TOTAIS por evento e
-# por hora — não diz de qual pessoa, marca ou anúncio foi cada um (dado do usuário vai em hash).
-# Por isso "Não Responderam" do pixel entra no funil só como total geral, nunca por lead.
-PIXEL_LETALK_ID = "1084763130768659"
-PIXEL_EVENTO_ETAPA = {"Lead": "lead", "Não Responderam": "nao_respondeu", "Simulação": "simulacao",
-                      "Test Drive": "test_drive", "Purchase": "venda"}
-_cache_pixel: dict[tuple, tuple[datetime, dict]] = {}
-
-
-@router.get("/funil-leads/pixel")
-def eventos_do_pixel(inicio: date, fim: date, user: User = Depends(get_current_user)):
-    import httpx
-
-    from app.config import META_ACCESS_TOKEN, META_API_VERSION, META_DEMO_MODE
-
-    if META_DEMO_MODE:
-        return {"disponivel": False, "etapas": {}}
-    chave = (inicio, fim)
-    agora = datetime.utcnow()
-    if chave in _cache_pixel and agora - _cache_pixel[chave][0] < timedelta(hours=1):
-        return _cache_pixel[chave][1]
-    de, ate = _utc_do_dia_local(inicio), _utc_do_dia_local(fim + timedelta(days=1))
-    epoch = datetime(1970, 1, 1)
-    try:
-        resp = httpx.get(
-            f"https://graph.facebook.com/{META_API_VERSION}/{PIXEL_LETALK_ID}/stats",
-            params={"aggregation": "event", "start_time": int((de - epoch).total_seconds()),
-                    "end_time": int((min(ate, agora) - epoch).total_seconds()), "access_token": META_ACCESS_TOKEN},
-            timeout=60,
-        )
-        resp.raise_for_status()
-    except Exception as exc:
-        return {"disponivel": False, "erro": str(exc)[:200], "etapas": {}}
-    totais: dict[str, int] = {}
-    for bloco in resp.json().get("data", []):
-        for item in bloco.get("data", []):
-            totais[item.get("value")] = totais.get(item.get("value"), 0) + int(item.get("count") or 0)
-    resultado = {"disponivel": True, "eventos": totais,
-                 "etapas": {etapa: totais.get(ev, 0) for ev, etapa in PIXEL_EVENTO_ETAPA.items()}}
-    _cache_pixel[chave] = (agora, resultado)
-    return resultado
 
 
 @router.get("/funil-leads/anuncios-sem-id")

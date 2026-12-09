@@ -207,6 +207,10 @@ class DailyMetric(Base):
     gasto = Column(Float, default=0)
     leads_formulario = Column(Integer, default=0)
     leads_whatsapp = Column(Integer, default=0)
+    # Parte de leads_formulario que veio de cadastro no SITE (pixel, "offsite_conversion.fb_pixel_lead").
+    # O "lead" do Meta soma formulário + site; o total continua em leads_formulario e esta coluna só
+    # diz quanto daquilo foi site (formulário de verdade = leads_formulario - leads_site). Desde 0.62.
+    leads_site = Column(Integer, default=0)
     fonte = Column(String, default="meta")  # "meta" | "manual"
 
     brand = relationship("Brand")
@@ -286,6 +290,55 @@ class InstagramFollowerDaily(Base):
     ganho = Column(Integer, default=0)
 
     instagram_account = relationship("InstagramAccount")
+
+
+class InstagramInsightDiario(Base):
+    """Insights do Instagram por conta e dia, pra aba Redes Sociais: quem começou a seguir,
+    quem deixou de seguir e visitas ao perfil. A API só entrega esses números somados no
+    intervalo pedido (`metric_type=total_value`), então cada dia é uma consulta própria — por
+    isso ficam guardados e só os dias recentes são relidos (ver app.redes_desempenho)."""
+
+    __tablename__ = "instagram_insight_diario"
+    __table_args__ = (UniqueConstraint("instagram_account_id", "data", name="uq_ig_insight_dia"),)
+
+    id = Column(Integer, primary_key=True)
+    instagram_account_id = Column(Integer, ForeignKey("instagram_accounts.id"), nullable=False)
+    data = Column(Date, nullable=False)
+    novos = Column(Integer, default=0)
+    perdas = Column(Integer, default=0)
+    visitas_perfil = Column(Integer, default=0)
+    atualizado_em = Column(DateTime, default=datetime.utcnow)
+
+
+class ConjuntoMeta(Base):
+    """Otimização e destino de cada conjunto de anúncios do Meta. Serve pra separar o gasto
+    das campanhas de "Visitas ao perfil" (otimização PROFILE_VISIT ou destino perfil do
+    Instagram), que o AdDailyMetric sozinho não sabe dizer."""
+
+    __tablename__ = "conjuntos_meta"
+
+    adset_id = Column(String, primary_key=True)
+    meta_account_id = Column(String, nullable=False)
+    otimizacao = Column(String, nullable=True)
+    destino = Column(String, nullable=True)
+    atualizado_em = Column(DateTime, default=datetime.utcnow)
+
+
+class ConversaoMetaEnvio(Base):
+    """Cada etapa do funil (LeadEvento) mandada à API de Conversões do Meta (app.conversoes_meta).
+    Uma linha por etapa e modo: o envio de teste não conta como enviado de verdade, então a mesma
+    etapa ainda vai no modo "ligado" depois."""
+
+    __tablename__ = "conversao_meta_envio"
+    __table_args__ = (UniqueConstraint("lead_evento_id", "modo", name="uq_conversao_evento_modo"),)
+
+    id = Column(Integer, primary_key=True)
+    lead_evento_id = Column(Integer, ForeignKey("lead_eventos.id"), nullable=False, index=True)
+    modo = Column(String, nullable=False)  # "teste" | "ligado"
+    evento = Column(String, nullable=False)  # nome mandado ao Meta (ex.: "Simulacao")
+    ok = Column(Boolean, nullable=False, default=False)
+    erro = Column(Text, nullable=True)
+    enviado_em = Column(DateTime, default=datetime.utcnow)
 
 
 class GoogleDailyMetric(Base):
@@ -454,14 +507,39 @@ class Lead(Base):
     # número está cadastrado duas vezes) e quando as etiquetas dele foram lidas pela última vez.
     letalk_client_ids = Column(String, nullable=True)
     letalk_conferido_em = Column(DateTime, nullable=True)
+    # Quem atendeu: o atendimento da conversa na Letalk (`attendance.userName`). Lido uma vez,
+    # até achar alguém (enquanto só o bot respondeu, fica vazio e tenta de novo na próxima).
+    letalk_atendente = Column(String, nullable=True)
+    letalk_atendente_id = Column(String, nullable=True)
+    letalk_atendimento_em = Column(DateTime, nullable=True)
     # Lead lido direto do formulário do Meta (app.meta_leads): id do lead no Meta, formulário de
     # origem e o lead como o Meta devolveu (prova da origem, mostrada na ficha).
     meta_lead_id = Column(String, nullable=True, unique=True, index=True)
     meta_form_id = Column(String, nullable=True)
     meta_bruto = Column(Text, nullable=True)
+    # Por onde o cliente entrou (ver app.letalk_links): vazio = formulário (Followize/Meta);
+    # "whatsapp_anuncio", "bio_instagram" ou "outros" = mandou mensagem por um link rastreável
+    # da Letalk, que fica guardado aqui.
+    canal = Column(String, nullable=True)
+    letalk_link_id = Column(Integer, nullable=True)
+    letalk_link_titulo = Column(String, nullable=True)
 
     brand = relationship("Brand")
     eventos = relationship("LeadEvento", back_populates="lead", cascade="all, delete-orphan")
+
+
+class LetalkLink(Base):
+    """Link rastreável da Letalk (Bio Instagram, Meta Ads WhatsApp...) e até onde as entradas
+    dele já foram lidas. A marca vem do título (ver app.letalk_links.MARCA_DO_LINK)."""
+
+    __tablename__ = "letalk_links"
+
+    id = Column(Integer, primary_key=True)  # id do link na Letalk
+    titulo = Column(String, nullable=False)
+    canal = Column(String, nullable=False)
+    brand_id = Column(Integer, ForeignKey("brands.id"), nullable=True)
+    lido_ate = Column(DateTime, nullable=True)  # clique mais recente já processado (UTC)
+    atualizado_em = Column(DateTime, default=datetime.utcnow)
 
 
 class LeadEvento(Base):
@@ -832,6 +910,8 @@ class SistemaEstado(Base):
 
     id = Column(Integer, primary_key=True)
     ultima_versao_notificada = Column(String, nullable=True)
+    # Meta mensal de leads do grupo (ver app/metas.py). Nulo = padrão de 4.500.
+    meta_leads_mes = Column(Integer, nullable=True)
     criado_em = Column(DateTime, default=datetime.utcnow)
 
 
